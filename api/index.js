@@ -2571,6 +2571,22 @@ Working this way is harder and more expensive. The actives still have to earn th
               )
           `;
 
+          // Self-heal any unredeemed 'pending' rows for this user + merchant whose 3-minute
+          // register timer was left orphaned (e.g. <2s back-out or dropped signal) when re-scanning QR.
+          await sql`
+            UPDATE "Redemption" r
+            SET status = CASE WHEN r.claimed_at IS NOT NULL THEN 'claimed' ELSE 'created' END,
+                expires_at = c.end_at
+            FROM "Campaign" c
+            WHERE r.campaign_id = c.id
+              AND r.user_id = ${userId}
+              AND c.merchant_id = ${qrCode.merchant_id}
+              AND r.status = 'pending'
+              AND r.redeemed = false
+              AND c.status = 'active'
+              AND (c.end_at IS NULL OR c.end_at > NOW())
+          `;
+
           // Find Redemption rows for this user + this merchant that are in 'created' status
           // (assigned to user, not yet activated — 'created' is the canonical pending state)
           const memberCampaigns = await sql`
@@ -3583,6 +3599,23 @@ Working this way is harder and more expensive. The actives still have to earn th
       try { payload = jwt.verify(authHeader.replace('Bearer ', ''), process.env.JWT_SECRET); }
       catch (err) { return send(res, 401, { success: false, error: 'Invalid token' }); }
 
+      // Self-heal orphaned 3-minute 'pending' rows whose register timer already elapsed (r.expires_at < NOW())
+      // on still-active campaigns so they revert to 'created'/'claimed' instead of falsely appearing as 'Expired' in History.
+      await sql`
+        UPDATE "Redemption" r
+        SET status = CASE WHEN r.claimed_at IS NOT NULL THEN 'claimed' ELSE 'created' END,
+            expires_at = c.end_at
+        FROM "Campaign" c
+        WHERE r.campaign_id = c.id
+          AND r.user_id = ${payload.userId}
+          AND r.status = 'pending'
+          AND r.redeemed = false
+          AND r.expires_at IS NOT NULL
+          AND r.expires_at < NOW()
+          AND c.status = 'active'
+          AND (c.end_at IS NULL OR c.end_at > NOW())
+      `;
+
       const history = await sql`
         SELECT
           r.id,
@@ -3846,12 +3879,19 @@ Working this way is harder and more expensive. The actives still have to earn th
       catch (err) { return send(res, 401, { success: false, error: 'Invalid token' }); }
 
       const cancelCampaignId = cancelActivateMatch[1];
+      let isExplicitCancel = false;
+      try {
+        const reqUrlObj = new URL(req.url || '', 'http://localhost');
+        isExplicitCancel = reqUrlObj.searchParams.get('explicit') === '1' || req.body?.explicit === true;
+      } catch (_) {
+        isExplicitCancel = req.body?.explicit === true;
+      }
 
       // Revert the most-recent pending Redemption → 'created', restore expires_at to campaign end date
-      // GUARD: Only cancel if activated more than 2 seconds ago.
+      // GUARD: Only cancel automatic/unmount calls if activated more than 2 seconds ago.
       // React's route transition causes a spurious cancel-activation within 0.5-0.8s
       // of activation — the 2s guard silently ignores those while still allowing
-      // legitimate cancels from tab navigation or app backgrounding.
+      // explicit human button cancels (?explicit=1) and legitimate >2s tab/background cancels.
       const cancelled = await sql`
         WITH target AS (
           SELECT id FROM "Redemption"
@@ -3859,7 +3899,7 @@ Working this way is harder and more expensive. The actives still have to earn th
             AND campaign_id = ${cancelCampaignId}
             AND status      = 'pending'
             AND redeemed    = false
-            AND issued_at   < NOW() - INTERVAL '2 seconds'
+            AND (${isExplicitCancel} = true OR issued_at < NOW() - INTERVAL '2 seconds')
           ORDER BY issued_at DESC
           LIMIT 1
         )
@@ -8057,6 +8097,7 @@ Working this way is harder and more expensive. The actives still have to earn th
         note TEXT,
         changed_at TIMESTAMPTZ DEFAULT NOW()
       )`;
+
       const history = await sql`
         SELECT * FROM "OnlineApplicationHistory"
         WHERE merchant_id = ${merchantId}
