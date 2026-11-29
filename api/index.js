@@ -408,13 +408,32 @@ async function autoEnrollUser(sql, userId, publicCode) {
     // 3. Assign only welcome campaigns (not merchant-targeted promotions) to new members.
     //    Targeted promotions have an AuditLog entry (action='promotion_created');
     //    welcome campaigns created at merchant signup do not.
+    //    Non-online initial welcome offers get a per-user 90-day expiration window.
     await sql`
-      INSERT INTO "Redemption" (id, user_id, campaign_id, token, issued_at, expires_at, redeemed, status)
-      SELECT gen_random_uuid()::text, ${userId}, c.id, gen_random_uuid()::text, NOW(), c.end_at, false, 'created'
+      INSERT INTO "Redemption" (id, user_id, campaign_id, token, issued_at, expires_at, member_expires_at, redeemed, status)
+      SELECT
+        gen_random_uuid()::text,
+        ${userId},
+        c.id,
+        gen_random_uuid()::text,
+        NOW(),
+        CASE
+          WHEN c.campaign_type = 'initial' AND c.end_at IS NULL AND COALESCE(m.business_presence, 'physical') != 'online'
+            THEN NOW() + INTERVAL '90 days'
+          ELSE c.end_at
+        END,
+        CASE
+          WHEN c.campaign_type = 'initial' AND c.end_at IS NULL AND COALESCE(m.business_presence, 'physical') != 'online'
+            THEN NOW() + INTERVAL '90 days'
+          ELSE NULL
+        END,
+        false,
+        'created'
       FROM "Campaign" c
+      JOIN "Merchant" m ON m.id = c.merchant_id
       WHERE c.merchant_id = ${qrData.merchant_id}
         AND c.status = 'active'
-        AND c.end_at > NOW()
+        AND (c.end_at IS NULL OR c.end_at > NOW())
         AND c.discount_percentage >= 0
         AND NOT EXISTS (
           SELECT 1 FROM "Redemption" r2 
@@ -1605,6 +1624,7 @@ module.exports = async function handler(req, res) {
       await sql`ALTER TABLE "Campaign" ADD COLUMN IF NOT EXISTS promo_code VARCHAR(100)`;
       await sql`ALTER TABLE "Redemption" ALTER COLUMN expires_at DROP NOT NULL`;
       await sql`ALTER TABLE "Redemption" ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ`;
+      await sql`ALTER TABLE "Redemption" ADD COLUMN IF NOT EXISTS "member_expires_at" TIMESTAMPTZ`;
       await sql`ALTER TABLE "NotificationQueue" ADD COLUMN IF NOT EXISTS promo_code VARCHAR(100)`;
       await sql`ALTER TABLE "NotificationQueue" ADD COLUMN IF NOT EXISTS is_online_merchant BOOLEAN DEFAULT false`;
       await sql`ALTER TABLE "NotificationQueue" ADD COLUMN IF NOT EXISTS website TEXT`;
@@ -1619,10 +1639,11 @@ module.exports = async function handler(req, res) {
       `;
       // Retroactive: set infinite expiration on all initial campaigns
       await sql`UPDATE "Campaign" SET end_at = NULL WHERE campaign_type = 'initial'`;
-      // Retroactive: null out expires_at on redemptions for initial campaigns
+      // Retroactive: null out expires_at on online-only redemptions without per-user member_expires_at
       await sql`
         UPDATE "Redemption" SET expires_at = NULL
         WHERE campaign_id IN (SELECT id FROM "Campaign" WHERE campaign_type = 'initial')
+          AND member_expires_at IS NULL
       `;
 
       // ── Online Merchant Platform: New Merchant columns ────────────
@@ -2471,7 +2492,7 @@ Working this way is harder and more expensive. The actives still have to earn th
             WHEN logo_url LIKE 'https://%' THEN logo_url
             ELSE '__custom__'
           END AS logo_url,
-          welcome_offer_text, account_blocked, billing_status, subscription_tier, member_limit, member_cap_notified, cap_block_count, updated_at
+          welcome_offer_text, business_presence, account_blocked, billing_status, subscription_tier, member_limit, member_cap_notified, cap_block_count, updated_at
         FROM "Merchant" WHERE id = ${qrCode.merchant_id} LIMIT 1
       `;
       if (!merchant) return send(res, 404, { success: false, error: 'Merchant not found' });
@@ -2531,13 +2552,14 @@ Working this way is harder and more expensive. The actives still have to earn th
           const userId = decoded.userId;
           resolvedUserId = userId; // mark as successfully authenticated
 
-          let joinSource = 'qr_scan';
+          let rawSource = '';
           try {
             const urlObj = new URL(req.url || '', 'http://localhost');
-            if (urlObj.searchParams.get('source') === 'app_discovery') {
-              joinSource = 'app_discovery';
-            }
+            rawSource = urlObj.searchParams.get('source') || '';
           } catch (_) {}
+          const joinSource = rawSource === 'app_discovery' ? 'app_discovery' : 'qr_scan';
+          // Physical store QR scan: explicit 'qr_scan' (or legacy app build without ?source), NOT app_discovery / activate_refresh
+          const isPhysicalQrScan = rawSource === 'qr_scan' || rawSource === '';
 
           // Auto-enroll the user into the merchant's member list if they aren't already
           await sql`
@@ -2551,9 +2573,28 @@ Working this way is harder and more expensive. The actives still have to earn th
 
           // Auto-assign only welcome campaigns (not merchant-targeted promotions) to new members.
           // Targeted promotions have an AuditLog entry; welcome campaigns do not.
+          // Non-online initial offers get a per-user 90-day expiration window.
+          const isOnlineMerchant = (merchant.business_presence || 'physical') === 'online';
           await sql`
-            INSERT INTO "Redemption" (id, user_id, campaign_id, token, issued_at, expires_at, redeemed, status)
-            SELECT gen_random_uuid()::text, ${userId}, c.id, gen_random_uuid()::text, NOW(), c.end_at, false, 'created'
+            INSERT INTO "Redemption" (id, user_id, campaign_id, token, issued_at, expires_at, member_expires_at, redeemed, status)
+            SELECT
+              gen_random_uuid()::text,
+              ${userId},
+              c.id,
+              gen_random_uuid()::text,
+              NOW(),
+              CASE
+                WHEN c.campaign_type = 'initial' AND c.end_at IS NULL AND ${!isOnlineMerchant} = true
+                  THEN NOW() + INTERVAL '90 days'
+                ELSE c.end_at
+              END,
+              CASE
+                WHEN c.campaign_type = 'initial' AND c.end_at IS NULL AND ${!isOnlineMerchant} = true
+                  THEN NOW() + INTERVAL '90 days'
+                ELSE NULL
+              END,
+              false,
+              'created'
             FROM "Campaign" c
             WHERE c.merchant_id = ${qrCode.merchant_id}
               AND c.status = 'active'
@@ -2576,7 +2617,7 @@ Working this way is harder and more expensive. The actives still have to earn th
           await sql`
             UPDATE "Redemption" r
             SET status = CASE WHEN r.claimed_at IS NOT NULL THEN 'claimed' ELSE 'created' END,
-                expires_at = c.end_at
+                expires_at = COALESCE(r.member_expires_at, c.end_at)
             FROM "Campaign" c
             WHERE r.campaign_id = c.id
               AND r.user_id = ${userId}
@@ -2587,11 +2628,33 @@ Working this way is harder and more expensive. The actives still have to earn th
               AND (c.end_at IS NULL OR c.end_at > NOW())
           `;
 
-          // Find Redemption rows for this user + this merchant that are in 'created' status
-          // (assigned to user, not yet activated — 'created' is the canonical pending state)
+          // Auto-renew expired unredeemed initial Welcome Offers ONLY on a physical in-store QR scan
+          // (so members who return to the store after Day 90 without ever having redeemed are welcomed with a fresh 90-day window).
+          if (isPhysicalQrScan && !isOnlineMerchant) {
+            await sql`
+              UPDATE "Redemption" r
+              SET status = CASE WHEN r.claimed_at IS NOT NULL THEN 'claimed' ELSE 'created' END,
+                  member_expires_at = NOW() + INTERVAL '90 days',
+                  expires_at = NOW() + INTERVAL '90 days'
+              FROM "Campaign" c
+              WHERE r.campaign_id = c.id
+                AND r.user_id = ${userId}
+                AND c.merchant_id = ${qrCode.merchant_id}
+                AND c.campaign_type = 'initial'
+                AND c.status = 'active'
+                AND c.end_at IS NULL
+                AND r.redeemed = false
+                AND COALESCE(r.status, 'created') != 'redeemed'
+                AND r.member_expires_at IS NOT NULL
+                AND r.member_expires_at <= NOW()
+            `;
+          }
+
+          // Find Redemption rows for this user + this merchant that are in 'created'/'claimed' status
+          // and whose per-user or campaign expiration has not passed.
           const memberCampaigns = await sql`
             SELECT c.id, c.title, c.discount_percentage, c.terms, c.status as campaign_status,
-                   c.start_at, c.end_at, c.campaign_type, c.promo_code,
+                   c.start_at, COALESCE(r.member_expires_at, c.end_at) as end_at, c.campaign_type, c.promo_code,
                    r.id as redemption_id, r.token, r.expires_at as redemption_expires_at,
                    r.redeemed, r.status as redemption_status
             FROM "Redemption" r
@@ -2602,6 +2665,7 @@ Working this way is harder and more expensive. The actives still have to earn th
               AND r.redeemed = false
               AND c.status = 'active'
               AND (c.end_at IS NULL OR c.end_at > NOW())
+              AND (r.member_expires_at IS NULL OR r.member_expires_at > NOW())
               AND c.discount_percentage >= 0
             ORDER BY c.created_at ASC
           `;
@@ -2926,7 +2990,11 @@ Working this way is harder and more expensive. The actives still have to earn th
           JOIN "Campaign" c ON c.id = r.campaign_id
           JOIN "User" u ON u.id = r.user_id
           WHERE c.merchant_id = ${targetMerchantId}
-            AND (r.status = 'expired' OR (r.redeemed = false AND r.expires_at < NOW() AND r.expires_at >= ${thirtyDaysAgo} AND COALESCE(r.status,'pending') != 'created'))
+            AND (
+              r.status = 'expired'
+              OR (r.redeemed = false AND r.expires_at < NOW() AND r.expires_at >= ${thirtyDaysAgo} AND COALESCE(r.status,'pending') != 'created')
+              OR (r.redeemed = false AND r.member_expires_at IS NOT NULL AND r.member_expires_at < NOW() AND r.member_expires_at >= ${thirtyDaysAgo})
+            )
         `;
       } else if (data.audience === 'never_redeemed') {
         qualifyingUsers = await sql`
@@ -3507,7 +3575,11 @@ Working this way is harder and more expensive. The actives still have to earn th
                 SELECT 1 FROM "Redemption" r3
                 WHERE r3.campaign_id = c2.id
                   AND r3.user_id = ${authedUserId}
-                  AND (r3.status = 'redeemed' OR r3.redeemed = true)
+                  AND (
+                    r3.status = 'redeemed'
+                    OR r3.redeemed = true
+                    OR (r3.redeemed = false AND r3.member_expires_at IS NOT NULL AND r3.member_expires_at <= NOW())
+                  )
               )) as offer_count,
            (SELECT MAX(c2.created_at) FROM "Campaign" c2
             WHERE c2.merchant_id = m.id AND c2.status = 'active'
@@ -3550,7 +3622,7 @@ Working this way is harder and more expensive. The actives still have to earn th
           c.title,
           c.discount_percentage,
           c.terms,
-          c.end_at,
+          COALESCE(r.member_expires_at, c.end_at) as end_at,
           c.campaign_type,
           m.business_presence,
           COALESCE(NULLIF(c.promo_code, ''), m.welcome_promo_code) as promo_code,
@@ -3567,7 +3639,11 @@ Working this way is harder and more expensive. The actives still have to earn th
           AND (c.end_at IS NULL OR c.end_at > NOW())
           AND NOT (
             r.id IS NOT NULL
-            AND (r.status = 'redeemed' OR r.redeemed = true)
+            AND (
+              r.status = 'redeemed'
+              OR r.redeemed = true
+              OR (r.redeemed = false AND r.member_expires_at IS NOT NULL AND r.member_expires_at <= NOW())
+            )
           )
           AND NOT (
             m.business_presence = 'online'
@@ -3604,7 +3680,7 @@ Working this way is harder and more expensive. The actives still have to earn th
       await sql`
         UPDATE "Redemption" r
         SET status = CASE WHEN r.claimed_at IS NOT NULL THEN 'claimed' ELSE 'created' END,
-            expires_at = c.end_at
+            expires_at = COALESCE(r.member_expires_at, c.end_at)
         FROM "Campaign" c
         WHERE r.campaign_id = c.id
           AND r.user_id = ${payload.userId}
@@ -3760,10 +3836,30 @@ Working this way is harder and more expensive. The actives still have to earn th
       const code = crypto.randomBytes(3).toString('hex').toUpperCase(); // 6 chars
 
       // Auto-join merchant member & verify campaign is active and unexpired
-      const [campaign] = await sql`SELECT merchant_id, status, end_at FROM "Campaign" WHERE id = ${campaignId}`;
+      const [campaign] = await sql`
+        SELECT c.merchant_id, c.status, c.end_at, c.campaign_type, m.business_presence
+        FROM "Campaign" c
+        JOIN "Merchant" m ON m.id = c.merchant_id
+        WHERE c.id = ${campaignId}
+      `;
       if (!campaign) return send(res, 404, { success: false, error: 'Campaign not found' });
 
       if (campaign.status === 'expired' || (campaign.end_at && new Date(campaign.end_at) <= new Date())) {
+        return send(res, 400, { success: false, error: 'This offer has expired and is no longer available.' });
+      }
+
+      // Enforce per-user 90-day member_expires_at if an unredeemed row exists and has already expired
+      const [expiredMemberRow] = await sql`
+        SELECT 1 FROM "Redemption"
+        WHERE user_id = ${payload.userId}
+          AND campaign_id = ${campaignId}
+          AND redeemed = false
+          AND status != 'redeemed'
+          AND member_expires_at IS NOT NULL
+          AND member_expires_at <= NOW()
+        LIMIT 1
+      `;
+      if (expiredMemberRow) {
         return send(res, 400, { success: false, error: 'This offer has expired and is no longer available.' });
       }
 
@@ -3824,9 +3920,23 @@ Working this way is harder and more expensive. The actives still have to earn th
         }
 
         // Safe to insert — first-time activation for a valid initial/welcome campaign
+        const shouldSetMemberExpiry =
+          campaign.campaign_type === 'initial' &&
+          !campaign.end_at &&
+          (campaign.business_presence || 'physical') !== 'online';
         const [inserted] = await sql`
-          INSERT INTO "Redemption" (id, user_id, campaign_id, token, issued_at, expires_at, redeemed, status)
-          VALUES (gen_random_uuid()::text, ${payload.userId}, ${campaignId}, ${code}, NOW(), NOW() + INTERVAL '3 minutes', false, 'pending')
+          INSERT INTO "Redemption" (id, user_id, campaign_id, token, issued_at, expires_at, member_expires_at, redeemed, status)
+          VALUES (
+            gen_random_uuid()::text,
+            ${payload.userId},
+            ${campaignId},
+            ${code},
+            NOW(),
+            NOW() + INTERVAL '3 minutes',
+            CASE WHEN ${shouldSetMemberExpiry} = true THEN NOW() + INTERVAL '90 days' ELSE NULL END,
+            false,
+            'pending'
+          )
           RETURNING *
         `;
         redemption = inserted;
@@ -3905,7 +4015,7 @@ Working this way is harder and more expensive. The actives still have to earn th
         )
         UPDATE "Redemption"
         SET status = CASE WHEN claimed_at IS NOT NULL THEN 'claimed' ELSE 'created' END,
-            expires_at = (SELECT end_at FROM "Campaign" WHERE id = ${cancelCampaignId})
+            expires_at = COALESCE("Redemption".member_expires_at, (SELECT end_at FROM "Campaign" WHERE id = ${cancelCampaignId}))
         FROM target
         WHERE "Redemption".id = target.id
         RETURNING *
@@ -4027,7 +4137,7 @@ Working this way is harder and more expensive. The actives still have to earn th
       if (!data.campaign_id) return send(res, 400, { success: false, error: 'Missing campaign_id' });
 
       const [redemption] = await sql`
-        SELECT r.id, r.user_id, r.status, r.claimed_at,
+        SELECT r.id, r.user_id, r.status, r.claimed_at, r.redeemed, r.member_expires_at,
                COALESCE(NULLIF(c.promo_code, ''), m.welcome_promo_code) as promo_code
         FROM "Redemption" r
         JOIN "Campaign" c ON c.id = r.campaign_id
@@ -4047,7 +4157,7 @@ Working this way is harder and more expensive. The actives still have to earn th
         // We verify the campaign is valid and the user is a member before creating anything.
 
         const [campaign] = await sql`
-          SELECT c.id, c.merchant_id, c.status, c.end_at,
+          SELECT c.id, c.merchant_id, c.status, c.end_at, c.campaign_type, m.business_presence,
                  COALESCE(NULLIF(c.promo_code, ''), m.welcome_promo_code) AS promo_code
           FROM "Campaign" c
           JOIN "Merchant" m ON m.id = c.merchant_id
@@ -4089,17 +4199,21 @@ Working this way is harder and more expensive. The actives still have to earn th
         }
 
         // Atomically insert a claimed Redemption row if none exists yet.
-        // The INSERT ... SELECT ... WHERE NOT EXISTS guard prevents duplicate rows
-        // in the rare case of two simultaneous requests for the same user+campaign.
+        // Non-online initial offers get a 90-day member_expires_at; pure online stays null (Option A).
+        const claimShouldSetMemberExpiry =
+          campaign.campaign_type === 'initial' &&
+          !campaign.end_at &&
+          (campaign.business_presence || 'physical') !== 'online';
         await sql`
-          INSERT INTO "Redemption" (id, user_id, campaign_id, token, issued_at, expires_at, redeemed, status, claimed_at)
+          INSERT INTO "Redemption" (id, user_id, campaign_id, token, issued_at, expires_at, member_expires_at, redeemed, status, claimed_at)
           SELECT
             gen_random_uuid()::text,
             ${payload.userId},
             ${data.campaign_id},
             gen_random_uuid()::text,
             NOW(),
-            ${campaign.end_at || null},
+            CASE WHEN ${claimShouldSetMemberExpiry} = true THEN NOW() + INTERVAL '90 days' ELSE ${campaign.end_at || null} END,
+            CASE WHEN ${claimShouldSetMemberExpiry} = true THEN NOW() + INTERVAL '90 days' ELSE NULL END,
             false,
             'claimed',
             NOW()
@@ -4124,6 +4238,11 @@ Working this way is harder and more expensive. The actives still have to earn th
       // Already claimed — return code idempotently without re-marking.
       if (redemption.status === 'claimed' || redemption.status === 'activated') {
         return send(res, 200, { success: true, already_claimed: true, data: { promo_code: redemption.promo_code, claimed_at: redemption.claimed_at } });
+      }
+
+      // Enforce per-user 90-day member_expires_at on unclaimed offers
+      if (redemption.member_expires_at && new Date(redemption.member_expires_at) <= new Date()) {
+        return send(res, 400, { success: false, error: 'This offer has expired and is no longer available.' });
       }
       if (!redemption.promo_code) {
         return send(res, 400, { success: false, error: 'This offer does not have a promo code' });
@@ -4272,7 +4391,7 @@ Working this way is harder and more expensive. The actives still have to earn th
                   WHEN c.campaign_type = 'announcement' OR c.discount_percentage = -1 THEN 'Announcement'
                   WHEN r.status = 'redeemed' OR r.redeemed = true THEN 'Redeemed'
                   WHEN r.status = 'claimed' THEN 'Claimed'
-                  WHEN c.end_at IS NOT NULL AND c.end_at < NOW() THEN 'Expired'
+                  WHEN COALESCE(r.member_expires_at, c.end_at) IS NOT NULL AND COALESCE(r.member_expires_at, c.end_at) < NOW() THEN 'Expired'
                   WHEN r.status = 'expired' THEN 'Expired'
                   WHEN r.status = 'pending' AND (r.expires_at IS NULL OR r.expires_at > NOW()) THEN 'Pending'
                   ELSE 'Created'

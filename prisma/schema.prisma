@@ -218,7 +218,8 @@ model Redemption {
   campaign                     Campaign      @relation(fields: [campaign_id], references: [id])
   token                        String        @unique
   issued_at                    DateTime      @default(now())
-  expires_at                   DateTime
+  expires_at                   DateTime?
+  member_expires_at            DateTime?
   redeemed                     Boolean       @default(false)
   redeemed_at                  DateTime?
   redeemed_by_merchant_user_id String?
