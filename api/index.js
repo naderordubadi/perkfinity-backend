@@ -10268,6 +10268,8 @@ Working this way is harder and more expensive. The actives still have to earn th
           email: rep.email,
           capabilities: { 
             transfers: { requested: true },
+            // NOTE: Stripe's API capability key `tax_reporting_us_1099_misc` covers BOTH 1099-NEC and 1099-MISC.
+            // Do NOT rename this key to `tax_reporting_us_1099_nec` (Stripe rejects unknown capability keys with HTTP 400).
             tax_reporting_us_1099_misc: { requested: true }
           },
           business_profile: {
@@ -10327,7 +10329,7 @@ Working this way is harder and more expensive. The actives still have to earn th
         if (!stripeClient) return send(res, 500, { success: false, error: 'Stripe not configured' });
 
         const account = await stripeClient.accounts.retrieve(rep.stripe_account_id);
-        const isComplete = account.charges_enabled && account.details_submitted;
+        const isComplete = Boolean(account.details_submitted && (account.payouts_enabled || account.charges_enabled));
 
         if (isComplete) {
           await sql`UPDATE "Contractor" SET stripe_onboarding_status = 'complete', updated_at = NOW() WHERE id = ${repId}`;
@@ -10551,17 +10553,26 @@ Working this way is harder and more expensive. The actives still have to earn th
     if (method === 'GET' && url.startsWith('/api/v1/admin/contractors/1099-report')) {
       if (!verifyAdminAuth(req)) return send(res, 401, { success: false, error: 'Unauthorized' });
       const rptYear = parseInt((new URL('http://x' + url)).searchParams.get('year')) || new Date().getFullYear();
+      // IRS & CA FTB Form 1099-NEC threshold: $2,000 (200000 cents) for tax years 2026+, $600 (60000 cents) for <= 2025
+      const thresholdCents = rptYear >= 2026 ? 200000 : 60000;
       const rptData = await sql`
-        SELECT c.id, c.full_name, c.legal_name, c.email, c.address,
+        SELECT c.id, c.full_name, c.legal_name, c.email, c.address, c.entity_type,
+          COALESCE(SUM(p.commission_cents)::int, 0) AS total_commission_ytd_cents,
+          COALESCE(SUM(p.retainer_cents)::int, 0) AS total_retainer_ytd_cents,
+          COALESCE(SUM(COALESCE(p.milestone_bonus_cents, 0) + COALESCE(p.retention_bonus_cents, 0) + COALESCE(p.signup_bonus_cents, 0) + COALESCE(p.special_bonus_cents, 0))::int, 0) AS total_bonus_ytd_cents,
+          COALESCE(SUM(p.total_cents)::int, 0) AS total_ytd_cents,
           COALESCE(SUM(p.total_cents)::int, 0) AS total_paid_cents,
-          COALESCE(SUM(p.total_cents)::int, 0) >= 60000 AS requires_1099
+          (
+            COALESCE(c.entity_type, '') NOT IN ('s_corporation', 'c_corporation')
+            AND COALESCE(SUM(p.total_cents)::int, 0) >= ${thresholdCents}
+          ) AS requires_1099
         FROM "Contractor" c
         JOIN "ContractorPayout" p ON p.contractor_id = c.id
         WHERE p.status = 'paid' AND EXTRACT(YEAR FROM p.paid_at) = ${rptYear}
-        GROUP BY c.id, c.full_name, c.legal_name, c.email, c.address
-        ORDER BY total_paid_cents DESC
+        GROUP BY c.id, c.full_name, c.legal_name, c.email, c.address, c.entity_type
+        ORDER BY total_ytd_cents DESC
       `;
-      return send(res, 200, { success: true, year: rptYear, data: rptData });
+      return send(res, 200, { success: true, year: rptYear, threshold_cents: thresholdCents, form_type: '1099-NEC', data: rptData });
     }
 
     // ── GET /api/v1/admin/contractor-payouts ──────────────────────────

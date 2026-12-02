@@ -150,7 +150,7 @@ function generateICAPdf(p) {
     h2('1. Independent Contractor Relationship');
     body('1.1 The Contractor is engaged as an independent contractor and not as an employee, partner, joint venturer, or agent of the Company. Nothing in this Agreement shall be construed to create an employment relationship.');
     body('1.2 The Contractor has full control over the manner and means by which the services are performed, subject to the results required by this Agreement. The Company shall not control the Contractor\'s work hours, schedule, methods, or tools.');
-    body('1.3 The Contractor is responsible for all federal, state, and local taxes on compensation received under this Agreement, including self-employment taxes. The Company will not withhold any taxes on behalf of the Contractor. Tax reporting, including the issuance of Form 1099-NEC for compensation of $600 or more in a calendar year, is handled securely via a third-party payment processor (currently Stripe).');
+    body('1.3 The Contractor is responsible for all federal, state, and local taxes on compensation received under this Agreement, including self-employment taxes. The Company will not withhold any taxes on behalf of the Contractor. Tax reporting, including the issuance of Form 1099-NEC for compensation of $2,000 or more in a calendar year (or the then-current IRS reporting threshold), is handled securely via a third-party payment processor (currently Stripe).');
     body('1.4 The Contractor is not entitled to any employee benefits, including but not limited to health insurance, retirement plans, paid time off, workers\' compensation, or unemployment insurance.');
     divider();
 
