@@ -11,6 +11,7 @@ const SibApiV3Sdk = require('sib-api-v3-sdk');
 const Stripe = require('stripe');
 const cheerio = require('cheerio');
 const { geocodeLocation, shouldRegeocodeLocation } = require('./lib/_geocode');
+const { enrichMerchantSeo, normalizeMerchantWebsite } = require('./_seo-enrichment');
 const {
   toPositiveIntOrNull,
   getTierMemberCap,
@@ -2096,6 +2097,7 @@ Working this way is harder and more expensive. The actives still have to earn th
                    ELSE '__custom__'
                  END AS promo_banner_url,
                  m.promo_description,
+                 m.seo_niche_headline, m.seo_summary, m.seo_keywords,
                  m.rating_score, m.rating_count, m.rating_platform, m.order_url, m.review_url,
                  l.address, l.city, l.state, l.postal_code,
                  (SELECT q.public_code FROM "QrCode" q WHERE q.merchant_id = m.id AND q.status = 'active' LIMIT 1) AS qr_public_code,
@@ -2135,6 +2137,7 @@ Working this way is harder and more expensive. The actives still have to earn th
                    ELSE '__custom__'
                  END AS promo_banner_url,
                  m.promo_description,
+                 m.seo_niche_headline, m.seo_summary, m.seo_keywords,
                  m.rating_score, m.rating_count, m.rating_platform, m.order_url, m.review_url,
                  l.address, l.city, l.state, l.postal_code,
                  (SELECT q.public_code FROM "QrCode" q WHERE q.merchant_id = m.id AND q.status = 'active' LIMIT 1) AS qr_public_code,
@@ -2195,6 +2198,7 @@ Working this way is harder and more expensive. The actives still have to earn th
                    ELSE '__custom__'
                  END AS promo_banner_url,
                  m.promo_description,
+                 m.seo_niche_headline,m.seo_summary,m.seo_keywords,
                  m.rating_score,m.rating_count,m.rating_platform,m.website,m.order_url,m.review_url,m.public_phone,m.public_email,
                  COALESCE(m.welcome_offer_text,(SELECT c.title FROM "Campaign" c WHERE c.merchant_id=m.id AND c.status='active' AND c.campaign_type='initial' ORDER BY c.created_at ASC LIMIT 1)) AS welcome_offer_text,
                  l.id AS location_id,
@@ -2233,6 +2237,7 @@ Working this way is harder and more expensive. The actives still have to earn th
                    ELSE '__custom__'
                  END AS promo_banner_url,
                  m.promo_description,
+                 m.seo_niche_headline,m.seo_summary,m.seo_keywords,
                  m.rating_score,m.rating_count,m.rating_platform,m.website,m.order_url,m.review_url,m.public_phone,m.public_email,
                  COALESCE(m.welcome_offer_text,(SELECT c.title FROM "Campaign" c WHERE c.merchant_id=m.id AND c.status='active' AND c.campaign_type='initial' ORDER BY c.created_at ASC LIMIT 1)) AS welcome_offer_text,
                  l.id AS location_id,
@@ -2301,6 +2306,7 @@ Working this way is harder and more expensive. The actives still have to earn th
                    ELSE '__custom__'
                  END AS promo_banner_url,
                  m.promo_description,
+                 m.seo_niche_headline,m.seo_summary,m.seo_keywords,
                  m.rating_score,m.rating_count,m.rating_platform,m.website,m.order_url,m.review_url,m.public_phone,m.public_email,
                  COALESCE(m.welcome_offer_text,(SELECT c.title FROM "Campaign" c WHERE c.merchant_id=m.id AND c.status='active' AND c.campaign_type='initial' ORDER BY c.created_at ASC LIMIT 1)) AS welcome_offer_text,
                  l.id AS location_id,
@@ -2338,6 +2344,7 @@ Working this way is harder and more expensive. The actives still have to earn th
                    ELSE '__custom__'
                  END AS promo_banner_url,
                  m.promo_description,
+                 m.seo_niche_headline,m.seo_summary,m.seo_keywords,
                  m.rating_score,m.rating_count,m.rating_platform,m.website,m.order_url,m.review_url,m.public_phone,m.public_email,
                  COALESCE(m.welcome_offer_text,(SELECT c.title FROM "Campaign" c WHERE c.merchant_id=m.id AND c.status='active' AND c.campaign_type='initial' ORDER BY c.created_at ASC LIMIT 1)) AS welcome_offer_text,
                  l.id AS location_id,
@@ -2375,6 +2382,7 @@ Working this way is harder and more expensive. The actives still have to earn th
                    ELSE '__custom__'
                  END AS promo_banner_url,
                  m.promo_description,
+                 m.seo_niche_headline,m.seo_summary,m.seo_keywords,
                  m.rating_score,m.rating_count,m.rating_platform,m.website,m.order_url,m.review_url,m.public_phone,m.public_email,
                  COALESCE(m.welcome_offer_text,(SELECT c.title FROM "Campaign" c WHERE c.merchant_id=m.id AND c.status='active' AND c.campaign_type='initial' ORDER BY c.created_at ASC LIMIT 1)) AS welcome_offer_text,
                  l.id AS location_id,
@@ -2412,6 +2420,7 @@ Working this way is harder and more expensive. The actives still have to earn th
                    ELSE '__custom__'
                  END AS promo_banner_url,
                  m.promo_description,
+                 m.seo_niche_headline,m.seo_summary,m.seo_keywords,
                  m.rating_score,m.rating_count,m.rating_platform,m.website,m.order_url,m.review_url,m.public_phone,m.public_email,
                  COALESCE(m.welcome_offer_text,(SELECT c.title FROM "Campaign" c WHERE c.merchant_id=m.id AND c.status='active' AND c.campaign_type='initial' ORDER BY c.created_at ASC LIMIT 1)) AS welcome_offer_text,
                  l.id AS location_id,
@@ -2449,6 +2458,7 @@ Working this way is harder and more expensive. The actives still have to earn th
                    ELSE '__custom__'
                  END AS promo_banner_url,
                  m.promo_description,
+                 m.seo_niche_headline,m.seo_summary,m.seo_keywords,
                  m.rating_score,m.rating_count,m.rating_platform,m.website,m.order_url,m.review_url,m.public_phone,m.public_email,
                  COALESCE(m.welcome_offer_text,(SELECT c.title FROM "Campaign" c WHERE c.merchant_id=m.id AND c.status='active' AND c.campaign_type='initial' ORDER BY c.created_at ASC LIMIT 1)) AS welcome_offer_text,
                  l.id AS location_id,
@@ -2486,6 +2496,7 @@ Working this way is harder and more expensive. The actives still have to earn th
                    ELSE '__custom__'
                  END AS promo_banner_url,
                  m.promo_description,
+                 m.seo_niche_headline,m.seo_summary,m.seo_keywords,
                  m.rating_score,m.rating_count,m.rating_platform,m.website,m.order_url,m.review_url,m.public_phone,m.public_email,
                  COALESCE(m.welcome_offer_text,(SELECT c.title FROM "Campaign" c WHERE c.merchant_id=m.id AND c.status='active' AND c.campaign_type='initial' ORDER BY c.created_at ASC LIMIT 1)) AS welcome_offer_text,
                  l.id AS location_id,
@@ -2523,6 +2534,7 @@ Working this way is harder and more expensive. The actives still have to earn th
                    ELSE '__custom__'
                  END AS promo_banner_url,
                  m.promo_description,
+                 m.seo_niche_headline,m.seo_summary,m.seo_keywords,
                  m.rating_score,m.rating_count,m.rating_platform,m.website,m.order_url,m.review_url,m.public_phone,m.public_email,
                  COALESCE(m.welcome_offer_text,(SELECT c.title FROM "Campaign" c WHERE c.merchant_id=m.id AND c.status='active' AND c.campaign_type='initial' ORDER BY c.created_at ASC LIMIT 1)) AS welcome_offer_text,
                  l.id AS location_id,
@@ -2561,6 +2573,7 @@ Working this way is harder and more expensive. The actives still have to earn th
                    ELSE '__custom__'
                  END AS promo_banner_url,
                  m.promo_description,
+                 m.seo_niche_headline,m.seo_summary,m.seo_keywords,
                  m.rating_score,m.rating_count,m.rating_platform,m.website,m.order_url,m.review_url,m.public_phone,m.public_email,
                  COALESCE(m.welcome_offer_text,(SELECT c.title FROM "Campaign" c WHERE c.merchant_id=m.id AND c.status='active' AND c.campaign_type='initial' ORDER BY c.created_at ASC LIMIT 1)) AS welcome_offer_text,
                  l.id AS location_id,
@@ -2912,6 +2925,14 @@ Working this way is harder and more expensive. The actives still have to earn th
             updated_at = NOW()
         WHERE id = ${merchantId}
       `;
+
+      // Auto-enrich website SEO before unhiding & notifying IndexNow
+      try {
+        const [claimSeoCheck] = await sql`SELECT seo_enrichment_status, website FROM "Merchant" WHERE id = ${merchantId} LIMIT 1`;
+        if (claimSeoCheck && claimSeoCheck.website && (!claimSeoCheck.seo_enrichment_status || claimSeoCheck.seo_enrichment_status === 'pending')) {
+          await enrichMerchantSeo(sql, merchantId, { timeoutMs: 7000 });
+        }
+      } catch (e) { console.warn('[AutoSEO] Claim enrich warning:', e.message); }
 
       await notifyIndexNowForMerchant(sql, merchantId);
 
@@ -6438,6 +6459,14 @@ Working this way is harder and more expensive. The actives still have to earn th
           return send(res, 400, { success: false, error: 'is_hidden must be a boolean' });
         }
         await sql`UPDATE "Merchant" SET is_hidden = ${body.is_hidden}, updated_at = NOW() WHERE id = ${merchantId}`;
+        if (body.is_hidden === false) {
+          try {
+            const [visSeoCheck] = await sql`SELECT seo_enrichment_status, website FROM "Merchant" WHERE id = ${merchantId} LIMIT 1`;
+            if (visSeoCheck && visSeoCheck.website && (!visSeoCheck.seo_enrichment_status || visSeoCheck.seo_enrichment_status === 'pending')) {
+              await enrichMerchantSeo(sql, merchantId, { timeoutMs: 7000 });
+            }
+          } catch (e) { console.warn('[AutoSEO] Unhide enrich warning:', e.message); }
+        }
         await notifyIndexNowForMerchant(sql, merchantId, { allowHidden: true });
         return send(res, 200, { success: true, message: 'Visibility updated' });
       } catch (err) {
@@ -6769,6 +6798,12 @@ Working this way is harder and more expensive. The actives still have to earn th
           }
         }
 
+        if (data.website && String(data.website).trim()) {
+          try {
+            await enrichMerchantSeo(sql, merchant.id, { timeoutMs: 7500 });
+          } catch (e) { console.warn('[AutoSEO] Pre-Setup create enrich warning:', e.message); }
+        }
+
         if (!isHidden) {
           await notifyIndexNowForMerchant(sql, merchant.id);
         }
@@ -6907,7 +6942,7 @@ Working this way is harder and more expensive. The actives still have to earn th
       const data = req.body || {};
       try {
         const [merchant] = await sql`
-          SELECT id, business_name, is_presetup, is_claimed, presetup_claimed_at, member_limit, trial_days, trial_ends_at, trial_paused_reason
+          SELECT id, business_name, website, seo_source_url, seo_enrichment_status, is_presetup, is_claimed, presetup_claimed_at, member_limit, trial_days, trial_ends_at, trial_paused_reason
           FROM "Merchant" WHERE id = ${merchantId} LIMIT 1
         `;
         if (!merchant) return send(res, 404, { success: false, error: 'Merchant not found' });
@@ -7082,6 +7117,15 @@ Working this way is harder and more expensive. The actives still have to earn th
           } else {
             await sql`DELETE FROM "ContractorMerchantAttribution" WHERE merchant_id = ${merchantId}`;
           }
+        }
+
+        const nextNormalizedSite = normalizeMerchantWebsite(data.website !== undefined ? data.website : merchant.website);
+        const siteChanged = Boolean(nextNormalizedSite && nextNormalizedSite !== merchant.seo_source_url);
+        const needsEnrichOnUnhide = Boolean(data.is_hidden === false && nextNormalizedSite && (!merchant.seo_enrichment_status || merchant.seo_enrichment_status === 'pending'));
+        if (siteChanged || needsEnrichOnUnhide) {
+          try {
+            await enrichMerchantSeo(sql, merchantId, { force: siteChanged, timeoutMs: 7000 });
+          } catch (e) { console.warn('[AutoSEO] Pre-Setup update enrich warning:', e.message); }
         }
 
         await notifyIndexNowForMerchant(sql, merchantId, { allowHidden: Boolean(data.is_hidden === true) });
@@ -8248,6 +8292,10 @@ Working this way is harder and more expensive. The actives still have to earn th
           VALUES (gen_random_uuid()::text, ${merchantId}, 'approved', ${billingWarning || null}, NOW())`;
       } catch (histErr) { console.error('History record failed (approve):', histErr.message); }
 
+      try {
+        await enrichMerchantSeo(sql, merchantId, { timeoutMs: 7500 });
+      } catch (e) { console.warn('[AutoSEO] Application approve enrich warning:', e.message); }
+
       await notifyIndexNowForMerchant(sql, merchantId);
 
       return send(res, 200, {
@@ -8317,6 +8365,10 @@ Working this way is harder and more expensive. The actives still have to earn th
           await emailApi.sendTransacEmail(emailObj);
         }
       } catch (emailErr) { console.error('Demo approval email failed:', emailErr.message); }
+
+      try {
+        await enrichMerchantSeo(sql, merchantId, { timeoutMs: 7500 });
+      } catch (e) { console.warn('[AutoSEO] Demo approve enrich warning:', e.message); }
 
       await notifyIndexNowForMerchant(sql, merchantId);
 

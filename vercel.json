@@ -18,6 +18,10 @@
       "schedule": "2 9 * * *"
     },
     {
+      "path": "/api/cron/enrich-merchant-seo",
+      "schedule": "4 9 * * *"
+    },
+    {
       "path": "/api/cron/generate-contractor-payouts",
       "schedule": "0 9 1 * *"
     },

@@ -92,6 +92,12 @@ model Merchant {
   trial_ends_at       DateTime?
   trial_warning_sent_at DateTime?
   trial_paused_reason String?
+  seo_niche_headline    String?
+  seo_summary           String?
+  seo_keywords          String[]  @default([])
+  seo_enrichment_status String?
+  seo_enriched_at       DateTime?
+  seo_source_url        String?
   created_at        DateTime           @default(now())
   updated_at        DateTime           @updatedAt
   campaigns         Campaign[]
