@@ -14,6 +14,10 @@
       "schedule": "0 9 * * *"
     },
     {
+      "path": "/api/cron/enforce-trials",
+      "schedule": "2 9 * * *"
+    },
+    {
       "path": "/api/cron/generate-contractor-payouts",
       "schedule": "0 9 1 * *"
     },

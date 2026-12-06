@@ -129,19 +129,28 @@ module.exports = async (req, res) => {
             if (updateSql) await updateSql;
             console.log(`[Stripe] Merchant ${merchantId} purchased sponsorship via checkout`);
           } else {
+            const [subMerch] = await sql`SELECT subscription_tier FROM "Merchant" WHERE id = ${merchantId} LIMIT 1`;
+            const effectiveSubTier = toTier
+              || (subMerch?.subscription_tier === 'presetup_50' || subMerch?.subscription_tier === 'trial' || subMerch?.subscription_tier === 'free' ? 'tier1' : subMerch?.subscription_tier)
+              || 'tier1';
             const tierLimitMap = {
               tier1: 999999, online_starter: 500, online_growth: 2500, online_scale: 999999,
             };
-            const newMemberLimit = toTier && tierLimitMap[toTier] ? tierLimitMap[toTier] : null;
+            const newMemberLimit = tierLimitMap[effectiveSubTier] || null;
 
             if (toCycle) {
               // Update merchant to active and change billing cycle
               await sql`
                 UPDATE "Merchant"
-                SET subscription_tier = COALESCE(${toTier}, subscription_tier, 'tier1'),
+                SET subscription_tier = ${effectiveSubTier},
                     billing_cycle = ${toCycle},
                     member_limit = COALESCE(${newMemberLimit}, member_limit),
                     billing_starts_at_member_count = NULL,
+                    trial_days = NULL,
+                    trial_ends_at = NULL,
+                    trial_warning_sent_at = NULL,
+                    trial_paused_reason = NULL,
+                    is_hidden = false,
                     member_cap_notified = false,
                     cap_block_count = 0,
                     stripe_customer_id = ${customerId},
@@ -157,9 +166,14 @@ module.exports = async (req, res) => {
               // Update merchant to active without changing billing cycle
               await sql`
                 UPDATE "Merchant"
-                SET subscription_tier = COALESCE(${toTier}, subscription_tier, 'tier1'),
+                SET subscription_tier = ${effectiveSubTier},
                     member_limit = COALESCE(${newMemberLimit}, member_limit),
                     billing_starts_at_member_count = NULL,
+                    trial_days = NULL,
+                    trial_ends_at = NULL,
+                    trial_warning_sent_at = NULL,
+                    trial_paused_reason = NULL,
+                    is_hidden = false,
                     member_cap_notified = false,
                     cap_block_count = 0,
                     stripe_customer_id = ${customerId},
@@ -188,6 +202,12 @@ module.exports = async (req, res) => {
                 member_limit = 999999,
                 promo_code = COALESCE(${effectivePromo}, promo_code),
                 billing_cycle = 'lifetime',
+                billing_starts_at_member_count = NULL,
+                trial_days = NULL,
+                trial_ends_at = NULL,
+                trial_warning_sent_at = NULL,
+                trial_paused_reason = NULL,
+                is_hidden = false,
                 stripe_customer_id = ${customerId},
                 account_blocked = false,
                 subscription_started_at = COALESCE(subscription_started_at, NOW()),

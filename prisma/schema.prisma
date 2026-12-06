@@ -88,6 +88,10 @@ model Merchant {
   stripe_payment_method_id String?
   stripe_subscription_id String?
   billing_starts_at_member_count Int?
+  trial_days          Int?
+  trial_ends_at       DateTime?
+  trial_warning_sent_at DateTime?
+  trial_paused_reason String?
   created_at        DateTime           @default(now())
   updated_at        DateTime           @updatedAt
   campaigns         Campaign[]
@@ -405,6 +409,23 @@ model SystemSetting {
   description String?
   created_at  DateTime @default(now())
   updated_at  DateTime @updatedAt
+
+  @@schema("public")
+}
+
+model AdminAccessCode {
+  id           String    @id @default(dbgenerated("gen_random_uuid()::text"))
+  code         String    @unique
+  label        String?
+  type         String?   @default("free_for_life")
+  member_limit Int?
+  trial_days   Int?
+  used         Boolean?  @default(false)
+  used_by      String?
+  used_at      DateTime?
+  expires_at   DateTime
+  use_count    Int?      @default(0)
+  created_at   DateTime? @default(now())
 
   @@schema("public")
 }

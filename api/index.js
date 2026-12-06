@@ -11,6 +11,17 @@ const SibApiV3Sdk = require('sib-api-v3-sdk');
 const Stripe = require('stripe');
 const cheerio = require('cheerio');
 const { geocodeLocation, shouldRegeocodeLocation } = require('./lib/_geocode');
+const {
+  toPositiveIntOrNull,
+  getTierMemberCap,
+  formatTrialTerms,
+  isPresetupMerchant,
+  computeTrialAlertState,
+  sortMerchantsByTrialUrgency,
+  shouldBlockNewMemberJoin,
+  getMerchantAndRepRecipients,
+  sendTrialAlertEmail
+} = require('./_trial-helpers');
 
 // ── Firebase Admin Init ──────────────────────────────────────────
 const admin = require('firebase-admin');
@@ -170,9 +181,11 @@ async function notifyIndexNowForMerchant(sql, merchantId, opts = {}) {
     if (!isOnlineOnly) {
       urlList.push('https://www.perkfinity.net/localperks');
       urlList.push('https://www.perkfinity.net/deals/orange-county');
+      urlList.push('https://www.perkfinity.net/merchants/orange-county');
       const citySlug = slugifyForSeo(m.city);
       if (citySlug && citySlug !== 'orange-county' && !citySlug.endsWith('-county')) {
         urlList.push(`https://www.perkfinity.net/deals/${citySlug}`);
+        urlList.push(`https://www.perkfinity.net/merchants/${citySlug}`);
       }
     }
     if (isOnlineOnly || m.business_presence === 'hybrid') {
@@ -218,14 +231,57 @@ function getPriceId(tier, billingCycle) {
 async function checkAndTriggerAutoTierUpgrade(sql, merchantId) {
   if (!merchantId) return;
   try {
-    const [merchant] = await sql`SELECT id, business_name, subscription_tier, member_limit, stripe_customer_id, stripe_payment_method_id, billing_status, billing_starts_at_member_count, billing_cycle FROM "Merchant" WHERE id = ${merchantId}`;
+    const [merchant] = await sql`
+      SELECT id, business_name, business_presence, subscription_tier, member_limit,
+             stripe_customer_id, stripe_payment_method_id, stripe_subscription_id,
+             billing_status, billing_starts_at_member_count, billing_cycle,
+             is_presetup, is_hidden, trial_days, trial_ends_at, trial_warning_sent_at, trial_paused_reason
+      FROM "Merchant" WHERE id = ${merchantId}
+    `;
     if (!merchant) return;
 
-    // Check online promo billing trigger FIRST (separate from trial→tier1 logic)
-    const onlinePromoTiers = ['online_starter', 'online_growth', 'online_scale'];
-    if (onlinePromoTiers.includes(merchant.subscription_tier) && merchant.billing_starts_at_member_count) {
-      const [countRow] = await sql`SELECT COUNT(*)::int as cnt FROM "MerchantMember" WHERE merchant_id = ${merchantId}`;
-      if (countRow && countRow.cnt >= merchant.billing_starts_at_member_count) {
+    const [countRow] = await sql`SELECT COUNT(*)::int as cnt FROM "MerchantMember" WHERE merchant_id = ${merchantId}`;
+    const memberCount = countRow ? countRow.cnt : 0;
+
+    // 1. Pre-Setup unpaid trial cap & 80% Amber early warning (no Stripe charge; cuts off SEO at 100%)
+    if (isPresetupMerchant(merchant) && !merchant.stripe_subscription_id && !['cancelled', 'deleted'].includes((merchant.billing_status || '').toLowerCase())) {
+      const cap = toPositiveIntOrNull(merchant.member_limit);
+      if (cap && memberCount >= cap && !merchant.trial_paused_reason) {
+        await sql`
+          UPDATE "Merchant"
+          SET is_hidden = true,
+              trial_paused_reason = 'member_cap',
+              updated_at = NOW()
+          WHERE id = ${merchantId}
+        `;
+        await notifyIndexNowForMerchant(sql, merchantId, { allowHidden: true });
+        try {
+          const recipients = await getMerchantAndRepRecipients(sql, merchantId);
+          const subject = `🚨 Action Required: ${merchant.business_name} reached ${cap} free members — upgrade to stay live`;
+          const html = `<p>Hi <strong>${merchant.business_name}</strong>,</p><p>Your free Pre-Setup cap of <strong>${cap} members</strong> has been reached. Your public SEO page, map listing, and new QR sign-ups are paused (existing members can still redeem). Upgrade in your <a href="https://www.perkfinity.net/dashboard.html">Merchant Dashboard</a> to restore full visibility immediately.</p>`;
+          if (recipients.merchantEmail) await sendTrialAlertEmail({ SibApiV3Sdk, to: recipients.merchantEmail, subject, html });
+          if (recipients.repEmail) await sendTrialAlertEmail({ SibApiV3Sdk, to: recipients.repEmail, subject: `[Rep Alert] ${merchant.business_name} Hit ${cap}-Member Free Cap`, html: `<p><strong>${merchant.business_name}</strong> reached ${memberCount}/${cap} members and is paused. Pinned to the top of your Rep Dashboard to close their upgrade.</p>` });
+          await sendTrialAlertEmail({ SibApiV3Sdk, to: recipients.adminEmail, subject: `[Admin Red Alert] ${merchant.business_name} Hit ${cap}-Member Free Cap`, html: `<p><strong>${merchant.business_name}</strong> (${merchantId}) reached ${memberCount}/${cap} members; <code>is_hidden = true</code> &amp; <code>trial_paused_reason = 'member_cap'</code> set.</p>` });
+        } catch (emailErr) { console.error('[PresetupCap] Alert email failed:', emailErr.message); }
+      } else if (cap && memberCount >= Math.ceil(cap * 0.8) && !merchant.trial_warning_sent_at && !merchant.trial_paused_reason) {
+        await sql`UPDATE "Merchant" SET trial_warning_sent_at = NOW(), updated_at = NOW() WHERE id = ${merchantId}`;
+        try {
+          const recipients = await getMerchantAndRepRecipients(sql, merchantId);
+          const remaining = Math.max(0, cap - memberCount);
+          const subject = `⏳ Heads Up: ${merchant.business_name} is at ${memberCount}/${cap} free members`;
+          const html = `<p>Hi <strong>${merchant.business_name}</strong>,</p><p>You've grown to <strong>${memberCount} of ${cap}</strong> free members (${remaining} remaining). Upgrade in your <a href="https://www.perkfinity.net/dashboard.html">Merchant Dashboard</a> before reaching ${cap} so your public SEO listing and new QR joins stay uninterrupted.</p>`;
+          if (recipients.merchantEmail) await sendTrialAlertEmail({ SibApiV3Sdk, to: recipients.merchantEmail, subject, html });
+          if (recipients.repEmail) await sendTrialAlertEmail({ SibApiV3Sdk, to: recipients.repEmail, subject: `[Rep Follow-Up] ${merchant.business_name} at ${memberCount}/${cap} Free Members`, html: `<p><strong>${merchant.business_name}</strong> is at ${memberCount}/${cap} members (80%+). Follow up to lock in their paid plan.</p>` });
+        } catch (emailErr) { console.error('[PresetupWarn] Amber email failed:', emailErr.message); }
+      }
+      return;
+    }
+
+    // 2. Online / Hybrid Promo billing trigger (supports member cap, trial days, or both)
+    const onlinePromoTiers = ['online_starter', 'online_growth', 'online_scale', 'tier1'];
+    if (onlinePromoTiers.includes(merchant.subscription_tier) && merchant.billing_starts_at_member_count && !merchant.stripe_subscription_id && merchant.billing_status !== 'payment_failed' && !merchant.account_blocked) {
+      const cap = merchant.billing_starts_at_member_count;
+      if (memberCount >= cap) {
         const STRIPE_KEY = process.env.STRIPE_SECRET_KEY;
         const priceId = getPriceId(merchant.subscription_tier, merchant.billing_cycle || 'monthly');
         if (STRIPE_KEY && priceId && merchant.stripe_customer_id && merchant.stripe_payment_method_id) {
@@ -237,18 +293,17 @@ async function checkAndTriggerAutoTierUpgrade(sql, merchantId) {
               default_payment_method: merchant.stripe_payment_method_id,
               metadata: { merchant_id: merchant.id, trigger: 'promo_member_limit' }
             });
-            // Reset member_limit to the correct tier cap now that billing has started.
-            // During the promo period, member_limit was set to the promo threshold (e.g. 25 or 200).
-            // Once billing is active, it must reflect the actual plan cap (500 for starter).
-            const tierCapAfterPromo = merchant.subscription_tier === 'online_starter' ? 500
-              : merchant.subscription_tier === 'online_growth' ? 2500 : null;
-            // Use Stripe's period_end for the next billing date — always accurate for monthly and annual
+            const tierCapAfterPromo = getTierMemberCap(merchant.subscription_tier);
             const promoNextBillingDate = subscription.current_period_end
               ? new Date(subscription.current_period_end * 1000)
               : null;
             await sql`
               UPDATE "Merchant"
               SET billing_starts_at_member_count = NULL,
+                  trial_days = NULL,
+                  trial_ends_at = NULL,
+                  trial_warning_sent_at = NULL,
+                  trial_paused_reason = NULL,
                   member_limit = ${tierCapAfterPromo},
                   member_cap_notified = false,
                   stripe_subscription_id = ${subscription.id},
@@ -258,32 +313,70 @@ async function checkAndTriggerAutoTierUpgrade(sql, merchantId) {
                   updated_at = NOW()
               WHERE id = ${merchantId}
             `;
-            // Send billing-started email
             try {
-              const [mu] = await sql`SELECT email FROM "MerchantUser" WHERE merchant_id = ${merchantId} LIMIT 1`;
-              const BREVO_KEY = process.env.BREVO_API_KEY;
-              if (BREVO_KEY && mu?.email) {
-                const brevoClient = SibApiV3Sdk.ApiClient.instance;
-                brevoClient.authentications['api-key'].apiKey = BREVO_KEY;
-                const emailApi = new SibApiV3Sdk.TransactionalEmailsApi();
-                const emailObj = new SibApiV3Sdk.SendSmtpEmail();
-                emailObj.sender = { name: 'Perkfinity', email: 'support@perkfinity.net' };
-                emailObj.to = [{ email: mu.email }];
-                emailObj.subject = `🎉 You've reached ${merchant.billing_starts_at_member_count} members — billing has started!`;
-                emailObj.htmlContent = `<div style="font-family:'Helvetica Neue',Arial,sans-serif;max-width:520px;margin:0 auto;"><div style="background:linear-gradient(135deg,#5b3fa5,#7c5cbf);padding:28px 24px;text-align:center;"><div style="color:#fff;font-size:24px;font-weight:800;">Perkfinity</div></div><div style="padding:28px 24px;"><div style="font-size:20px;font-weight:700;color:#5b3fa5;margin-bottom:16px;">🎉 Congratulations, ${merchant.business_name}!</div><p style="font-size:15px;color:#555;line-height:1.6;">You've reached your promo member threshold. Your subscription is now active and your card on file will be billed monthly going forward.</p><p style="font-size:15px;color:#555;">Thank you for growing with Perkfinity!</p></div></div>`;
-                await emailApi.sendTransacEmail(emailObj);
+              const recipients = await getMerchantAndRepRecipients(sql, merchantId);
+              if (recipients.merchantEmail) {
+                await sendTrialAlertEmail({
+                  SibApiV3Sdk,
+                  to: recipients.merchantEmail,
+                  subject: `🎉 You've reached ${cap} members — billing has started!`,
+                  html: `<div style="font-family:'Helvetica Neue',Arial,sans-serif;max-width:520px;margin:0 auto;"><div style="background:linear-gradient(135deg,#5b3fa5,#7c5cbf);padding:28px 24px;text-align:center;"><div style="color:#fff;font-size:24px;font-weight:800;">Perkfinity</div></div><div style="padding:28px 24px;"><div style="font-size:20px;font-weight:700;color:#5b3fa5;margin-bottom:16px;">🎉 Congratulations, ${merchant.business_name}!</div><p style="font-size:15px;color:#555;line-height:1.6;">You've reached your promo member threshold. Your subscription is now active and your card on file will be billed going forward.</p><p style="font-size:15px;color:#555;">Thank you for growing with Perkfinity!</p></div></div>`
+                });
               }
             } catch (emailErr) { console.error('Billing-started email failed:', emailErr.message); }
-            console.log(`Online promo billing triggered for merchant ${merchantId} at ${countRow.cnt} members`);
+            console.log(`Online promo billing triggered for merchant ${merchantId} at ${memberCount} members`);
           } catch (stripeErr) {
             console.error(`Online promo Stripe charge failed for ${merchantId}:`, stripeErr.message);
+            // Card declined on promo trial end -> immediately pause + hide SEO page (no free SEO leak)
+            await sql`
+              UPDATE "Merchant"
+              SET billing_status = 'payment_failed',
+                  account_blocked = true,
+                  is_hidden = true,
+                  payment_failed_at = NOW(),
+                  payment_failure_reminder_count = 0,
+                  trial_paused_reason = 'payment_failed',
+                  updated_at = NOW()
+              WHERE id = ${merchantId}
+            `;
+            await sql`UPDATE "Campaign" SET status = 'expired', updated_at = NOW() WHERE merchant_id = ${merchantId} AND status = 'active'`;
+            await notifyIndexNowForMerchant(sql, merchantId, { allowHidden: true });
+            try {
+              const recipients = await getMerchantAndRepRecipients(sql, merchantId);
+              const failSubj = `🚨 Action Required: Payment Failed — ${merchant.business_name} Is Paused`;
+              if (recipients.merchantEmail) await sendTrialAlertEmail({ SibApiV3Sdk, to: recipients.merchantEmail, subject: failSubj, html: `<p>Hi <strong>${merchant.business_name}</strong>,</p><p>You reached ${cap} free members, and your card on file declined. Update your payment method in your <a href="https://www.perkfinity.net/dashboard.html">Merchant Dashboard</a> to restore your SEO page and campaigns.</p>` });
+              if (recipients.repEmail) await sendTrialAlertEmail({ SibApiV3Sdk, to: recipients.repEmail, subject: `[Rep Alert] ${failSubj}`, html: `<p><strong>${merchant.business_name}</strong> hit ${cap} members and their card declined. Follow up via your Rep Dashboard.</p>` });
+              await sendTrialAlertEmail({ SibApiV3Sdk, to: recipients.adminEmail, subject: `[Admin Red Alert] ${failSubj}`, html: `<p><strong>${merchant.business_name}</strong> (${merchantId}) promo charge declined at ${cap} members; account blocked &amp; SEO hidden.</p>` });
+            } catch (emailErr) { console.error('[PromoFail] Alert email failed:', emailErr.message); }
           }
         }
+      } else if (memberCount >= Math.ceil(cap * 0.8) && !merchant.trial_warning_sent_at) {
+        await sql`UPDATE "Merchant" SET trial_warning_sent_at = NOW(), updated_at = NOW() WHERE id = ${merchantId}`;
+        try {
+          const recipients = await getMerchantAndRepRecipients(sql, merchantId);
+          if (recipients.merchantEmail) {
+            await sendTrialAlertEmail({
+              SibApiV3Sdk,
+              to: recipients.merchantEmail,
+              subject: `⏳ Heads Up: ${merchant.business_name} is at ${memberCount}/${cap} free trial members`,
+              html: `<p>Hi <strong>${merchant.business_name}</strong>,</p><p>You've reached <strong>${memberCount} of ${cap}</strong> free trial members. Once you hit ${cap} members, billing on your selected plan starts automatically on your card on file.</p>`
+            });
+          }
+          if (recipients.repEmail) {
+            await sendTrialAlertEmail({
+              SibApiV3Sdk,
+              to: recipients.repEmail,
+              subject: `[Rep Follow-Up] ${merchant.business_name} at ${memberCount}/${cap} Trial Members`,
+              html: `<p><strong>${merchant.business_name}</strong> reached ${memberCount}/${cap} trial members (80%+).</p>`
+            });
+          }
+        } catch (emailErr) { console.error('[PromoWarn] Amber email failed:', emailErr.message); }
       }
-    } else if (merchant && (merchant.subscription_tier === 'trial' || merchant.subscription_tier === 'free')) {
-      const limit = merchant.member_limit || 100;
-      const [countRow] = await sql`SELECT COUNT(*)::int as cnt FROM "MerchantMember" WHERE merchant_id = ${merchantId}`;
-      if (countRow && countRow.cnt >= limit) {
+    } else if (merchant && (merchant.subscription_tier === 'trial' || merchant.subscription_tier === 'free') && !merchant.stripe_subscription_id && merchant.billing_status !== 'payment_failed') {
+      const limit = (merchant.member_limit !== null && merchant.member_limit !== undefined)
+        ? toPositiveIntOrNull(merchant.member_limit)
+        : ((!merchant.trial_days && !merchant.trial_ends_at) ? 100 : null);
+      if (limit && memberCount >= limit) {
         // If merchant has a saved payment method, create a Stripe subscription automatically
         const STRIPE_KEY = process.env.STRIPE_SECRET_KEY;
         const PRICE_ID = process.env.STRIPE_TIER1_PRICE_ID;
@@ -293,16 +386,19 @@ async function checkAndTriggerAutoTierUpgrade(sql, merchantId) {
             const subscription = await stripeClient.subscriptions.create({
               customer: merchant.stripe_customer_id,
               items: [{ price: PRICE_ID }],
-              // Omit default_payment_method so Stripe safely falls back to the customer's portal-managed default card
               metadata: { merchant_id: merchant.id }
             });
-            // Use Stripe's period_end for the next billing date (correct for both monthly and annual)
             const trialNextBillingDate = subscription.current_period_end
               ? new Date(subscription.current_period_end * 1000)
               : null;
             await sql`
               UPDATE "Merchant" 
-              SET subscription_tier = 'tier1', 
+              SET subscription_tier = 'tier1',
+                  member_limit = NULL,
+                  trial_days = NULL,
+                  trial_ends_at = NULL,
+                  trial_warning_sent_at = NULL,
+                  trial_paused_reason = NULL,
                   stripe_subscription_id = ${subscription.id},
                   billing_status = 'active',
                   subscription_started_at = NOW(),
@@ -310,26 +406,21 @@ async function checkAndTriggerAutoTierUpgrade(sql, merchantId) {
                   updated_at = NOW() 
               WHERE id = ${merchantId}
             `;
-            console.log(`Auto-upgraded merchant ${merchantId} to tier1 via Stripe (${countRow.cnt} members, limit was ${limit})`);
+            console.log(`Auto-upgraded merchant ${merchantId} to tier1 via Stripe (${memberCount} members, limit was ${limit})`);
           } catch (stripeErr) {
             console.error(`Stripe auto-charge failed for merchant ${merchantId}:`, stripeErr.message);
-            // Block account and record failure timestamp for the reminder job
-            await sql`UPDATE "Merchant" SET subscription_tier = 'tier1', billing_status = 'payment_failed', account_blocked = true, payment_failed_at = NOW(), payment_failure_reminder_count = 0, updated_at = NOW() WHERE id = ${merchantId}`;
+            await sql`UPDATE "Merchant" SET subscription_tier = 'tier1', billing_status = 'payment_failed', account_blocked = true, is_hidden = true, trial_paused_reason = 'payment_failed', payment_failed_at = NOW(), payment_failure_reminder_count = 0, updated_at = NOW() WHERE id = ${merchantId}`;
             await sql`UPDATE "Campaign" SET status = 'expired', updated_at = NOW() WHERE merchant_id = ${merchantId} AND status = 'active'`;
-            // Send Day-0 notification email to merchant immediately
+            await notifyIndexNowForMerchant(sql, merchantId, { allowHidden: true });
             try {
               const [mu] = await sql`SELECT email FROM "MerchantUser" WHERE merchant_id = ${merchantId} LIMIT 1`;
-              const BREVO_KEY = process.env.BREVO_API_KEY;
-              if (BREVO_KEY && mu?.email) {
-                const brevoClient = SibApiV3Sdk.ApiClient.instance;
-                brevoClient.authentications['api-key'].apiKey = BREVO_KEY;
-                const emailApi = new SibApiV3Sdk.TransactionalEmailsApi();
-                const emailObj = new SibApiV3Sdk.SendSmtpEmail();
-                emailObj.sender = { name: 'Perkfinity Support', email: 'support@perkfinity.net' };
-                emailObj.to = [{ email: mu.email }];
-                emailObj.subject = 'Action Required: Payment Failed — Your Perkfinity Account Is Paused';
+              if (mu?.email) {
                 const bizName = merchant?.business_name ? ` ${merchant.business_name}` : '';
-                emailObj.htmlContent = `
+                await sendTrialAlertEmail({
+                  SibApiV3Sdk,
+                  to: mu.email,
+                  subject: 'Action Required: Payment Failed — Your Perkfinity Account Is Paused',
+                  html: `
                   <div style="font-family:'Helvetica Neue',Arial,sans-serif;max-width:520px;margin:0 auto;background:#ffffff;border-radius:16px;overflow:hidden;border:1px solid #eee;">
                     <div style="background:linear-gradient(135deg,#5b3fa5,#7c5cbf);padding:28px 24px;text-align:center;">
                       <div style="color:#fff;font-size:24px;font-weight:800;">Perkfinity</div>
@@ -356,19 +447,16 @@ async function checkAndTriggerAutoTierUpgrade(sql, merchantId) {
                       </div>
                       <p style="font-size:13px;color:#aaa;text-align:center;">Need help? Reply to this email and our team will assist you right away.</p>
                     </div>
-                  </div>
-                `;
-                await emailApi.sendTransacEmail(emailObj);
-                console.log(`[PaymentFailed] Day-0 email sent to ${mu.email} for merchant ${merchantId}`);
+                  </div>`
+                });
               }
             } catch (emailErr) {
               console.error('[PaymentFailed] Day-0 email send failed:', emailErr.message);
             }
           }
         } else {
-          // No Stripe setup — just upgrade tier (legacy behavior)
           await sql`UPDATE "Merchant" SET subscription_tier = 'tier1', updated_at = NOW() WHERE id = ${merchantId}`;
-          console.log(`Auto-upgraded merchant ${merchantId} to tier1 (no Stripe — legacy) (${countRow.cnt} members, limit was ${limit})`);
+          console.log(`Auto-upgraded merchant ${merchantId} to tier1 (no Stripe — legacy) (${memberCount} members, limit was ${limit})`);
         }
       }
     }
@@ -383,16 +471,20 @@ async function autoEnrollUser(sql, userId, publicCode) {
     const [qrData] = await sql`SELECT merchant_id FROM "QrCode" WHERE public_code = ${publicCode} AND status = 'active'`;
     if (!qrData) return;
 
-    // Cap guard: block auto-enrollment for capped online tiers already at their member limit.
-    // This mirrors the same check in GET /qr/resolve/:code so auth flows cannot bypass the cap.
-    const _cappedAutoTiers = ['online_starter', 'online_growth'];
-    const [_capMerchAuto] = await sql`SELECT subscription_tier, member_limit, billing_status FROM "Merchant" WHERE id = ${qrData.merchant_id} LIMIT 1`;
-    if (_capMerchAuto && _cappedAutoTiers.includes(_capMerchAuto.subscription_tier) && _capMerchAuto.member_limit && _capMerchAuto.billing_status === 'active') {
-      const [_capCntAuto] = await sql`SELECT COUNT(*)::int as cnt FROM "MerchantMember" WHERE merchant_id = ${qrData.merchant_id}`;
-      if (_capCntAuto && _capCntAuto.cnt >= _capMerchAuto.member_limit) {
-        console.log(`[MemberCap-Auth] Auto-enroll blocked for merchant ${qrData.merchant_id} (${_capCntAuto.cnt}/${_capMerchAuto.member_limit}) — user ${userId} not enrolled`);
-        return;
-      }
+    // Cap guard: block NEW enrollments for capped paid tiers and paused/at-cap unpaid Pre-Setups.
+    // Existing members who already joined remain allowed to view/redeem their saved welcome offer.
+    const [_capMerchAuto] = await sql`
+      SELECT subscription_tier, member_limit, billing_status, stripe_subscription_id, is_presetup, trial_ends_at, trial_paused_reason
+      FROM "Merchant" WHERE id = ${qrData.merchant_id} LIMIT 1
+    `;
+    const [_existingMemAuto] = await sql`
+      SELECT 1 FROM "MerchantMember" WHERE merchant_id = ${qrData.merchant_id} AND user_id = ${userId} LIMIT 1
+    `;
+    const [_capCntAuto] = await sql`SELECT COUNT(*)::int as cnt FROM "MerchantMember" WHERE merchant_id = ${qrData.merchant_id}`;
+    const blockDecision = shouldBlockNewMemberJoin(_capMerchAuto, _capCntAuto ? _capCntAuto.cnt : 0, Boolean(_existingMemAuto));
+    if (blockDecision.blocked) {
+      console.log(`[MemberCap-Auth] Auto-enroll blocked for merchant ${qrData.merchant_id} (${blockDecision.reason}) — user ${userId} not enrolled`);
+      return;
     }
 
     // 1. Add to member list
@@ -712,15 +804,17 @@ module.exports = async function handler(req, res) {
         ? generateWelcomePromoCode(data.name)
         : null;
 
-      // Admin promo code validation → member_limit / tier
+      // Admin promo code validation → member_limit / trial_days / tier
       let memberLimit = 100;
+      let trialDays = null;
+      let trialEndsAt = null;
       let selectedTier = data.tier || 'trial';
       let skipStripe = false;
       let promoCode = (data.promo_code || '').trim().toUpperCase();
       let extendedTrial = false;
       if (promoCode) {
         const [accessCode] = await sql`
-          SELECT id, label, type, member_limit, used
+          SELECT id, label, type, member_limit, trial_days, used
           FROM "AdminAccessCode"
           WHERE code = ${promoCode} AND expires_at > NOW()
           LIMIT 1
@@ -730,7 +824,10 @@ module.exports = async function handler(req, res) {
           if (accessCode.used) return send(res, 400, { success: false, error: 'This promo code has already been used.' });
           memberLimit = 999999; selectedTier = 'free_for_life'; skipStripe = true;
         } else if (accessCode.type === 'extended_trial') {
-          memberLimit = accessCode.member_limit || 100; extendedTrial = true;
+          trialDays = toPositiveIntOrNull(accessCode.trial_days);
+          trialEndsAt = trialDays ? new Date(Date.now() + trialDays * 86400000) : null;
+          memberLimit = toPositiveIntOrNull(accessCode.member_limit) || (trialDays ? null : 100);
+          extendedTrial = true;
         } else if (accessCode.type === 'pouf') {
           if (accessCode.used) return send(res, 400, { success: false, error: 'This promo code has already been used.' });
           if (selectedTier !== 'online_scale' || data.billing_cycle !== 'annual') return send(res, 400, { success: false, error: 'POUF Lifetime codes are only valid on the Scale (Annual) plan.' });
@@ -743,9 +840,9 @@ module.exports = async function handler(req, res) {
 
       // Insert merchant with presence and welcome offer fields
       const [merchant] = await sql`
-        INSERT INTO "Merchant" (id, business_name, contact_name, phone, public_phone, public_email, website, pos_system, business_presence, welcome_promo_code, welcome_offer_text, subscription_tier, member_limit, promo_code, business_category, status, created_at, updated_at)
-        VALUES (gen_random_uuid()::text, ${data.name}, ${data.contactName}, ${data.phone}, ${data.public_phone ? data.public_phone.trim() : null}, ${data.public_email ? data.public_email.trim().toLowerCase() : null}, ${data.website || ''}, ${data.pos_system || ''}, ${presence}, ${welcomePromoCode}, ${data.welcome_offer_text}, ${selectedTier}, ${memberLimit}, ${promoCode}, ${data.business_category || null}, 'active', ${now}, ${now})
-        RETURNING id, business_name, subscription_tier, member_limit, welcome_promo_code
+        INSERT INTO "Merchant" (id, business_name, contact_name, phone, public_phone, public_email, website, pos_system, business_presence, welcome_promo_code, welcome_offer_text, subscription_tier, member_limit, trial_days, trial_ends_at, promo_code, business_category, status, created_at, updated_at)
+        VALUES (gen_random_uuid()::text, ${data.name}, ${data.contactName}, ${data.phone}, ${data.public_phone ? data.public_phone.trim() : null}, ${data.public_email ? data.public_email.trim().toLowerCase() : null}, ${data.website || ''}, ${data.pos_system || ''}, ${presence}, ${welcomePromoCode}, ${data.welcome_offer_text}, ${selectedTier}, ${memberLimit}, ${trialDays}, ${trialEndsAt}, ${promoCode}, ${data.business_category || null}, 'active', ${now}, ${now})
+        RETURNING id, business_name, subscription_tier, member_limit, trial_days, trial_ends_at, welcome_promo_code
       `;
 
       if (skipStripe && promoCode) {
@@ -878,19 +975,21 @@ module.exports = async function handler(req, res) {
       // Welcome promo code: HIBRANDNAME (auto-generated system code for QR join flow)
       const welcomePromoCode = generateWelcomePromoCode(data.name);
 
-      // Promo code validation (extended_trial only)
-      let memberLimit = data.tier === 'online_starter' ? 500 : data.tier === 'online_growth' ? 2500 : null;
+      // Promo code validation (extended_trial supports free members, free days, or both)
+      let memberLimit = getTierMemberCap(data.tier);
       let billingStartsAt = null;
+      let trialDays = null;
       let promoCode = (data.promo_code || '').trim().toUpperCase() || null;
       if (promoCode) {
         const [accessCode] = await sql`
-          SELECT id, type, member_limit FROM "AdminAccessCode"
+          SELECT id, type, member_limit, trial_days FROM "AdminAccessCode"
           WHERE code = ${promoCode} AND expires_at > NOW() LIMIT 1
         `;
         if (!accessCode) return send(res, 400, { success: false, error: 'Invalid or expired promo code.' });
         if (accessCode.type !== 'extended_trial') return send(res, 400, { success: false, error: 'Only extended trial promo codes are accepted.' });
-        memberLimit = accessCode.member_limit || 150;
-        billingStartsAt = memberLimit;
+        billingStartsAt = toPositiveIntOrNull(accessCode.member_limit);
+        trialDays = toPositiveIntOrNull(accessCode.trial_days);
+        if (billingStartsAt) memberLimit = billingStartsAt;
         await sql`UPDATE "AdminAccessCode" SET use_count = use_count + 1, used_at = NOW() WHERE code = ${promoCode}`;
       }
 
@@ -923,7 +1022,7 @@ module.exports = async function handler(req, res) {
           id, business_name, contact_name, phone, public_phone, public_email, website, business_presence,
           welcome_promo_code, welcome_offer_text, subscription_tier, member_limit,
           promo_code, status, billing_status, application_status,
-          business_category, billing_starts_at_member_count, is_multi_location,
+          business_category, billing_starts_at_member_count, trial_days, is_multi_location,
           billing_cycle,
           stripe_customer_id, stripe_payment_method_id, logo_url, cover_photo_url, created_at, updated_at
         ) VALUES (
@@ -932,7 +1031,7 @@ module.exports = async function handler(req, res) {
           ${data.website}, ${applyPresence}, ${welcomePromoCode}, ${data.welcome_offer_text},
           ${data.tier}, ${memberLimit}, ${promoCode}, 'active', 'trial',
           'pending', ${data.category},
-          ${billingStartsAt}, ${isMultiLocation},
+          ${billingStartsAt}, ${trialDays}, ${isMultiLocation},
           ${billingCycleValue},
           ${customer.id}, ${data.stripe_payment_method_id}, ${logoUrl}, ${coverPhotoUrl}, ${now}, ${now}
         )
@@ -1056,13 +1155,14 @@ module.exports = async function handler(req, res) {
       const now = new Date();
       const welcomePromoCode = generateWelcomePromoCode(data.name);
 
-      let memberLimit = data.tier === 'online_starter' ? 500 : data.tier === 'online_growth' ? 2500 : null;
+      let memberLimit = getTierMemberCap(data.tier);
       let billingStartsAt = null;
+      let trialDays = null;
       let skipStripe = false;
       let promoCode = (data.promo_code || '').trim().toUpperCase() || null;
       if (promoCode) {
         const [accessCode] = await sql`
-          SELECT id, type, member_limit, used FROM "AdminAccessCode"
+          SELECT id, type, member_limit, trial_days, used FROM "AdminAccessCode"
           WHERE code = ${promoCode} AND expires_at > NOW() LIMIT 1
         `;
         if (!accessCode) return send(res, 400, { success: false, error: 'Invalid or expired promo code.' });
@@ -1071,8 +1171,9 @@ module.exports = async function handler(req, res) {
           memberLimit = 999999; skipStripe = true;
           data.tier = 'free_for_life';
         } else if (accessCode.type === 'extended_trial') {
-          memberLimit = accessCode.member_limit || 150;
-          billingStartsAt = memberLimit;
+          billingStartsAt = toPositiveIntOrNull(accessCode.member_limit);
+          trialDays = toPositiveIntOrNull(accessCode.trial_days);
+          if (billingStartsAt) memberLimit = billingStartsAt;
           await sql`UPDATE "AdminAccessCode" SET use_count = use_count + 1, used_at = NOW() WHERE code = ${promoCode}`;
         } else if (accessCode.type === 'pouf') {
           if (accessCode.used) return send(res, 400, { success: false, error: 'This promo code has already been used.' });
@@ -1109,7 +1210,7 @@ module.exports = async function handler(req, res) {
           id, business_name, contact_name, phone, public_phone, public_email, website, business_presence,
           welcome_promo_code, welcome_offer_text, subscription_tier, member_limit,
           promo_code, status, billing_status, application_status,
-          business_category, billing_starts_at_member_count, is_multi_location,
+          business_category, billing_starts_at_member_count, trial_days, is_multi_location,
           billing_cycle,
           stripe_customer_id, logo_url, cover_photo_url, created_at, updated_at
         ) VALUES (
@@ -1118,7 +1219,7 @@ module.exports = async function handler(req, res) {
           ${data.website || null}, ${applyPresence}, ${welcomePromoCode}, ${data.welcome_offer_text},
           ${data.tier}, ${memberLimit}, ${promoCode}, 'active', null,
           'in_progress', ${data.category},
-          ${billingStartsAt}, ${isMultiLocation},
+          ${billingStartsAt}, ${trialDays}, ${isMultiLocation},
           ${billingCycleValue2},
           ${customer.id}, null, ${coverPhotoUrl2}, ${now}, ${now}
         )
@@ -2049,6 +2150,8 @@ Working this way is harder and more expensive. The actives still have to earn th
       }
 
       const formattedMerchants = merchants.map(m => formatMerchantImages(m, req));
+      res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=300, stale-while-revalidate=3600');
+      res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=300, stale-while-revalidate=3600');
       return send(res, 200, { success: true, count: formattedMerchants.length, data: formattedMerchants });
     }
 
@@ -2473,6 +2576,8 @@ Working this way is harder and more expensive. The actives still have to earn th
       }
 
       const formattedMerchants = merchants.map(m => formatMerchantImages(m, req));
+      res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=300, stale-while-revalidate=3600');
+      res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=300, stale-while-revalidate=3600');
       return send(res, 200, { success: true, count: formattedMerchants.length, data: formattedMerchants });
     }
 
@@ -2492,65 +2597,73 @@ Working this way is harder and more expensive. The actives still have to earn th
             WHEN logo_url LIKE 'https://%' THEN logo_url
             ELSE '__custom__'
           END AS logo_url,
-          welcome_offer_text, business_presence, account_blocked, billing_status, subscription_tier, member_limit, member_cap_notified, cap_block_count, updated_at
+          welcome_offer_text, business_presence, account_blocked, billing_status, subscription_tier,
+          member_limit, member_cap_notified, cap_block_count, updated_at,
+          is_presetup, is_hidden, stripe_subscription_id, trial_days, trial_ends_at, trial_paused_reason
         FROM "Merchant" WHERE id = ${qrCode.merchant_id} LIMIT 1
       `;
       if (!merchant) return send(res, 404, { success: false, error: 'Merchant not found' });
       if (merchant.billing_status === 'deleted') return send(res, 403, { success: false, error: 'This store is no longer available' });
       if (merchant.account_blocked) return send(res, 403, { success: false, error: 'This merchant is currently inactive' });
 
-      // Fix A: Enforce online plan tier member cap (online_starter=500, online_growth=2500, online_scale=unlimited).
-      // Block new joins when a capped tier merchant is at their limit. Does not affect physical/mobile/trial merchants.
-      const _cappedOnlineTiers = ['online_starter', 'online_growth'];
-      if (_cappedOnlineTiers.includes(merchant.subscription_tier) && merchant.member_limit && merchant.billing_status === 'active') {
-        const [_capCount] = await sql`SELECT COUNT(*)::int as cnt FROM "MerchantMember" WHERE merchant_id = ${qrCode.merchant_id}`;
-        if (_capCount && _capCount.cnt >= merchant.member_limit) {
-          console.log(`[MemberCap] Merchant ${qrCode.merchant_id} at tier cap (${_capCount.cnt}/${merchant.member_limit}). Join blocked.`);
-          // Notification: fires on first blocked join, then every 25 blocked joins after that.
-          const _preIncCount = merchant.cap_block_count || 0;
-          const _isFirstBlock = !merchant.member_cap_notified;
-          const _isPeriodicBlock = !_isFirstBlock && (_preIncCount + 1) % 25 === 0;
-          await sql`UPDATE "Merchant" SET cap_block_count = COALESCE(cap_block_count, 0) + 1, member_cap_notified = true, updated_at = NOW() WHERE id = ${qrCode.merchant_id}`;
-          if (_isFirstBlock || _isPeriodicBlock) {
-            try {
-              const [_capMu] = await sql`SELECT email FROM "MerchantUser" WHERE merchant_id = ${qrCode.merchant_id} LIMIT 1`;
-              const BREVO_KEY = process.env.BREVO_API_KEY;
-              if (BREVO_KEY && _capMu?.email) {
-                const brevoClient = SibApiV3Sdk.ApiClient.instance;
-                brevoClient.authentications['api-key'].apiKey = BREVO_KEY;
-                const emailApi = new SibApiV3Sdk.TransactionalEmailsApi();
-                const emailObj = new SibApiV3Sdk.SendSmtpEmail();
-                emailObj.sender = { name: 'Perkfinity Support', email: 'support@perkfinity.net' };
-                emailObj.to = [{ email: _capMu.email }];
-                const _tierLabel = merchant.subscription_tier === 'online_starter' ? 'Starter (500 members)' : 'Growth (2,500 members)';
-                const _nextTier = merchant.subscription_tier === 'online_starter' ? 'Growth' : 'Scale';
-                emailObj.subject = _isFirstBlock
-                  ? `⚠️ A new member couldn't join ${merchant.business_name} — your plan is full`
-                  : `⚠️ Reminder: New members are still being turned away from ${merchant.business_name}`;
-                emailObj.htmlContent = `<div style="font-family:'Helvetica Neue',Arial,sans-serif;max-width:520px;margin:0 auto;background:#ffffff;border-radius:16px;overflow:hidden;border:1px solid #eee;"><div style="background:linear-gradient(135deg,#5b3fa5,#7c5cbf);padding:28px 24px;text-align:center;"><div style="color:#fff;font-size:24px;font-weight:800;">Perkfinity</div></div><div style="padding:28px 24px;"><div style="font-size:20px;font-weight:700;color:#e67e22;margin-bottom:16px;">⚠️ A member just tried to join — but couldn't</div><p style="font-size:15px;color:#555;line-height:1.6;">Hi <strong>${merchant.business_name}</strong>,<br><br>Someone new just tried to join your Perkfinity page but was turned away because your <strong>${_tierLabel}</strong> plan has reached its ${merchant.member_limit}-member limit.</p><div style="background:#fff7ed;border:1.5px solid #fed7aa;border-radius:10px;padding:16px 20px;margin-bottom:20px;"><div style="font-size:13px;font-weight:700;color:#c2410c;margin-bottom:8px;">What's happening right now:</div><ul style="margin:0;padding-left:18px;font-size:13px;color:#7c2d12;line-height:2;"><li>New potential members are being turned away from your page</li><li><strong>This will keep happening</strong> until you upgrade your plan</li><li>Your current ${merchant.member_limit} members and all active campaigns are unaffected</li></ul></div><p style="font-size:15px;color:#555;line-height:1.6;margin-bottom:16px;">Don't lose customers — upgrade now to keep your doors open to new members:</p><table width="100%" cellpadding="0" cellspacing="0" style="margin-bottom:24px;"><tr><td style="padding-bottom:10px;"><a href="https://perkfinity.net/dashboard.html" style="display:block;background:#5b3fa5;color:#fff;font-weight:700;text-decoration:none;padding:14px 20px;border-radius:10px;font-size:14px;text-align:center;">Upgrade to Growth — Up to 2,500 Members</a></td></tr><tr><td><a href="https://perkfinity.net/dashboard.html" style="display:block;background:#1e1b4b;color:#fff;font-weight:700;text-decoration:none;padding:14px 20px;border-radius:10px;font-size:14px;text-align:center;">Go Scale — Unlimited Members</a></td></tr></table><p style="font-size:13px;color:#aaa;text-align:center;">Need help choosing? Reply to this email and our team will assist you right away.</p></div></div>`;
-                await emailApi.sendTransacEmail(emailObj);
-                console.log(`[MemberCap] ${_isFirstBlock ? 'First' : 'Periodic'} cap notification sent to ${_capMu.email} for merchant ${qrCode.merchant_id} (block #${_preIncCount + 1})`);
-              }
-            } catch (_capEmailErr) {
-              console.error('[MemberCap] Upgrade email failed:', _capEmailErr.message);
-            }
-          }
-          return send(res, 403, { success: false, error: 'This store has reached its current member capacity. Please check back later.' });
+      // Decode optional user token BEFORE cap guard so existing members can ALWAYS redeem their saved welcome offer
+      let resolvedUserId = null;
+      const authHeader = req.headers.authorization;
+      if (authHeader && authHeader.startsWith('Bearer ')) {
+        try {
+          const decoded = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET);
+          resolvedUserId = decoded.userId || null;
+        } catch (err) {
+          resolvedUserId = null;
         }
+      }
+
+      let isExistingMember = false;
+      if (resolvedUserId) {
+        const [existingMem] = await sql`
+          SELECT 1 FROM "MerchantMember" WHERE merchant_id = ${qrCode.merchant_id} AND user_id = ${resolvedUserId} LIMIT 1
+        `;
+        isExistingMember = Boolean(existingMem);
+      }
+
+      // Unified capacity & trial expiration guard (online Starter/Growth caps AND unpaid Pre-Setup cap/days)
+      const [_capCount] = await sql`SELECT COUNT(*)::int as cnt FROM "MerchantMember" WHERE merchant_id = ${qrCode.merchant_id}`;
+      const currentMemberCount = _capCount ? _capCount.cnt : 0;
+      const qrBlock = shouldBlockNewMemberJoin(merchant, currentMemberCount, isExistingMember);
+      if (qrBlock.blocked) {
+        console.log(`[MemberCap] Merchant ${qrCode.merchant_id} blocked new join (${qrBlock.reason}, ${currentMemberCount}/${merchant.member_limit || 'time'}).`);
+        const _preIncCount = merchant.cap_block_count || 0;
+        const _isFirstBlock = !merchant.member_cap_notified;
+        const _isPeriodicBlock = !_isFirstBlock && (_preIncCount + 1) % 25 === 0;
+        await sql`UPDATE "Merchant" SET cap_block_count = COALESCE(cap_block_count, 0) + 1, member_cap_notified = true, updated_at = NOW() WHERE id = ${qrCode.merchant_id}`;
+        if ((_isFirstBlock || _isPeriodicBlock) && qrBlock.reason === 'paid_tier_cap') {
+          try {
+            const [_capMu] = await sql`SELECT email FROM "MerchantUser" WHERE merchant_id = ${qrCode.merchant_id} LIMIT 1`;
+            if (_capMu?.email) {
+              const _tierLabel = merchant.subscription_tier === 'online_starter' ? 'Starter (500 members)' : 'Growth (2,500 members)';
+              await sendTrialAlertEmail({
+                SibApiV3Sdk,
+                to: _capMu.email,
+                subject: _isFirstBlock
+                  ? `⚠️ A new member couldn't join ${merchant.business_name} — your plan is full`
+                  : `⚠️ Reminder: New members are still being turned away from ${merchant.business_name}`,
+                html: `<div style="font-family:'Helvetica Neue',Arial,sans-serif;max-width:520px;margin:0 auto;background:#ffffff;border-radius:16px;overflow:hidden;border:1px solid #eee;"><div style="background:linear-gradient(135deg,#5b3fa5,#7c5cbf);padding:28px 24px;text-align:center;"><div style="color:#fff;font-size:24px;font-weight:800;">Perkfinity</div></div><div style="padding:28px 24px;"><div style="font-size:20px;font-weight:700;color:#e67e22;margin-bottom:16px;">⚠️ A member just tried to join — but couldn't</div><p style="font-size:15px;color:#555;line-height:1.6;">Hi <strong>${merchant.business_name}</strong>,<br><br>Someone new just tried to join your Perkfinity page but was turned away because your <strong>${_tierLabel}</strong> plan has reached its ${merchant.member_limit}-member limit.</p><div style="text-align:center;margin:20px 0;"><a href="https://perkfinity.net/dashboard.html" style="display:inline-block;background:#5b3fa5;color:#fff;font-weight:700;text-decoration:none;padding:14px 24px;border-radius:10px;font-size:14px;">Upgrade Your Plan Now →</a></div></div></div>`
+              });
+            }
+          } catch (_capEmailErr) {
+            console.error('[MemberCap] Upgrade email failed:', _capEmailErr.message);
+          }
+        }
+        return send(res, 403, { success: false, error: 'This store has reached its current member capacity. Please check back later.' });
       }
 
       const [location] = await sql`SELECT address, city, state, postal_code FROM "MerchantLocation" WHERE merchant_id = ${qrCode.merchant_id} AND is_active = true LIMIT 1`;
 
       let campaigns = [];
-      let resolvedUserId = null; // tracks successfully authenticated user — controls fallback eligibility
 
-      // If user is authenticated, return ONLY their assigned campaigns for this merchant
-      const authHeader = req.headers.authorization;
-      if (authHeader && authHeader.startsWith('Bearer ')) {
+      if (resolvedUserId) {
         try {
-          const decoded = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET);
-          const userId = decoded.userId;
-          resolvedUserId = userId; // mark as successfully authenticated
+          const userId = resolvedUserId;
 
           let rawSource = '';
           try {
@@ -2780,6 +2893,11 @@ Working this way is harder and more expensive. The actives still have to earn th
         WHERE merchant_id = ${merchantId} AND id = ${payload.userId}
       `;
 
+      // Fetch trial_days so Pre-Setup time clock starts strictly upon Claim
+      const [claimMerch] = await sql`SELECT trial_days FROM "Merchant" WHERE id = ${merchantId} LIMIT 1`;
+      const claimTrialDays = toPositiveIntOrNull(claimMerch?.trial_days);
+      const claimTrialEndsAt = claimTrialDays ? new Date(Date.now() + claimTrialDays * 86400000) : null;
+
       // Update Merchant
       await sql`
         UPDATE "Merchant"
@@ -2789,6 +2907,7 @@ Working this way is harder and more expensive. The actives still have to earn th
             is_hidden = false,
             temp_password_plain = NULL,
             presetup_claimed_at = NOW(),
+            trial_ends_at = COALESCE(trial_ends_at, ${claimTrialEndsAt}),
             onboarding_complete = true,
             updated_at = NOW()
         WHERE id = ${merchantId}
@@ -6119,14 +6238,16 @@ Working this way is harder and more expensive. The actives still have to earn th
                me.public_email, me.public_phone,
                (SELECT email FROM "MerchantUser" WHERE merchant_id = me.id LIMIT 1) AS owner_email,
                me.stripe_subscription_id, me.stripe_payment_method_id, me.billing_starts_at_member_count, me.member_limit,
+               me.trial_days, me.trial_ends_at, me.trial_warning_sent_at, me.trial_paused_reason,
                me.is_presetup, me.is_claimed, me.presetup_claimed_at,
-               (SELECT COUNT(*) FROM "MerchantMember" WHERE merchant_id = me.id) AS member_count
+               (SELECT COUNT(*)::int FROM "MerchantMember" WHERE merchant_id = me.id) AS member_count
         FROM "ContractorMerchantAttribution" a
         JOIN "Merchant" me ON me.id = a.merchant_id
         WHERE a.contractor_id = ${repId}
         ORDER BY a.created_at DESC
       `;
-      return send(res, 200, { success: true, data: repMerchants });
+      const sortedRepMerchants = sortMerchantsByTrialUrgency(repMerchants);
+      return send(res, 200, { success: true, data: sortedRepMerchants });
     }
 
     // ── GET /api/v1/rep/earnings ─────────────────────────────────
@@ -6264,7 +6385,8 @@ Working this way is harder and more expensive. The actives still have to earn th
           m.declined_at, m.subscription_started_at, m.next_billing_date, m.is_multi_location,
           m.status, m.is_hidden, m.subscription_tier, m.member_limit, m.billing_cycle, m.billing_status,
           m.application_status, m.stripe_customer_id, m.stripe_payment_method_id, m.stripe_subscription_id,
-          m.billing_starts_at_member_count, m.created_at, m.updated_at, m.is_presetup, m.is_claimed,
+          m.billing_starts_at_member_count, m.trial_days, m.trial_ends_at, m.trial_warning_sent_at, m.trial_paused_reason,
+          m.created_at, m.updated_at, m.is_presetup, m.is_claimed,
           m.temp_password_plain, m.presetup_claimed_at, m.is_app_sponsored, m.app_sponsored_until,
           m.is_web_sponsored, m.web_sponsored_until, m.is_fullpage_sponsored, m.fullpage_sponsored_until,
           m.stripe_web_sponsor_subscription_id, m.stripe_app_sponsor_subscription_id,
@@ -6296,6 +6418,7 @@ Working this way is harder and more expensive. The actives still have to earn th
             password_hash: undefined,
             tier: m.subscription_tier || 'free',
             status: m.status || 'active',
+            trial_alert: computeTrialAlertState(m),
             is_web_sponsored: m.is_web_sponsored && (!m.web_sponsored_until || new Date(m.web_sponsored_until) >= new Date()) ? true : false,
             is_app_sponsored: m.is_app_sponsored && (!m.app_sponsored_until || new Date(m.app_sponsored_until) >= new Date()) ? true : false
           })),
@@ -6395,6 +6518,93 @@ Working this way is harder and more expensive. The actives still have to earn th
       }
     }
 
+    // ── PATCH /api/v1/admin/merchants/:id/trial-terms ───────────────────
+    const trialTermsAdminMatch = url.match(/^\/api\/v1\/admin\/merchants\/([a-zA-Z0-9_-]+)\/trial-terms$/);
+    if (method === 'PATCH' && trialTermsAdminMatch) {
+      if (!verifyAdminAuth(req)) return send(res, 401, { success: false, error: 'Unauthorized' });
+      const merchantId = trialTermsAdminMatch[1];
+      try {
+        const body = req.body || {};
+        const [m] = await sql`
+          SELECT id, is_presetup, is_claimed, subscription_tier, billing_cycle, billing_status, stripe_subscription_id, stripe_payment_method_id, trial_days, trial_ends_at, trial_paused_reason, member_limit, billing_starts_at_member_count
+          FROM "Merchant" WHERE id = ${merchantId} LIMIT 1
+        `;
+        if (!m) return send(res, 404, { success: false, error: 'Merchant not found' });
+
+        const bsLower = (m.billing_status || '').toLowerCase();
+        const tierLower = (m.subscription_tier || '').toLowerCase();
+        const isActivePaidOrLifetime = Boolean(
+          (m.stripe_subscription_id && (bsLower === 'active' || bsLower === 'pending_cancellation'))
+          || tierLower === 'free_for_life'
+          || tierLower === 'pouf'
+          || m.billing_cycle === 'lifetime'
+          || (!m.is_presetup && bsLower === 'active' && !m.stripe_subscription_id && !m.stripe_payment_method_id && m.member_limit === null && !m.trial_days && m.billing_cycle === 'monthly')
+        );
+        if (isActivePaidOrLifetime) {
+          return send(res, 400, { success: false, error: 'Not Applicable: Trial terms cannot be applied to an active paid, lifetime, Free-For-Life, or demo account.' });
+        }
+
+        const hasMemField = body.member_limit !== undefined;
+        const hasDaysField = body.trial_days !== undefined;
+        const hasEndsField = body.trial_ends_at !== undefined;
+        const nextMemberLimit = hasMemField ? toPositiveIntOrNull(body.member_limit) : m.member_limit;
+        const nextTrialDays = hasDaysField ? toPositiveIntOrNull(body.trial_days) : m.trial_days;
+
+        let nextTrialEndsAt = m.trial_ends_at;
+        if (hasEndsField) {
+          nextTrialEndsAt = body.trial_ends_at ? new Date(body.trial_ends_at) : null;
+        } else if (hasDaysField) {
+          if (!nextTrialDays) {
+            nextTrialEndsAt = null;
+          } else if (nextTrialDays !== m.trial_days || !m.trial_ends_at) {
+            nextTrialEndsAt = (!isPresetupMerchant(m) || m.is_claimed)
+              ? new Date(Date.now() + nextTrialDays * 86400000)
+              : null;
+          }
+        }
+
+        const [cntRow] = await sql`SELECT COUNT(*)::int as cnt FROM "MerchantMember" WHERE merchant_id = ${merchantId}`;
+        const curCnt = cntRow ? cntRow.cnt : 0;
+        const stillWithinMembers = !nextMemberLimit || curCnt < nextMemberLimit;
+        const stillWithinDays = !nextTrialEndsAt || new Date(nextTrialEndsAt) > new Date();
+        const stillWithinTerms = Boolean(stillWithinMembers && stillWithinDays);
+        const shouldReactivatePaused = Boolean(m.trial_paused_reason && body.unpause !== false && stillWithinTerms);
+
+        const nextBillingStartCount = (!isPresetupMerchant(m) && !m.stripe_subscription_id && hasMemField)
+          ? toPositiveIntOrNull(body.member_limit)
+          : m.billing_starts_at_member_count;
+
+        await sql`
+          UPDATE "Merchant"
+          SET member_limit = ${nextMemberLimit},
+              billing_starts_at_member_count = ${nextBillingStartCount},
+              trial_days = ${nextTrialDays},
+              trial_ends_at = ${nextTrialEndsAt},
+              trial_warning_sent_at = CASE WHEN ${stillWithinTerms} THEN NULL ELSE trial_warning_sent_at END,
+              trial_paused_reason = CASE WHEN ${shouldReactivatePaused} THEN NULL ELSE trial_paused_reason END,
+              is_hidden = CASE WHEN ${shouldReactivatePaused} THEN false ELSE is_hidden END,
+              updated_at = NOW()
+          WHERE id = ${merchantId}
+        `;
+        if (shouldReactivatePaused) {
+          await notifyIndexNowForMerchant(sql, merchantId);
+        }
+        return send(res, 200, {
+          success: true,
+          message: 'Trial terms updated cleanly.',
+          data: {
+            member_limit: nextMemberLimit,
+            trial_days: nextTrialDays,
+            trial_ends_at: nextTrialEndsAt,
+            unpaused: shouldReactivatePaused
+          }
+        });
+      } catch (err) {
+        console.error('Update trial terms error:', err);
+        return send(res, 500, { success: false, error: 'Failed to update trial terms' });
+      }
+    }
+
     // ── POST /api/v1/admin/merchants/presetup ─────────────────────
     if (method === 'POST' && url === '/api/v1/admin/merchants/presetup') {
       if (!verifyAdminAuth(req)) return send(res, 401, { success: false, error: 'Unauthorized' });
@@ -6434,7 +6644,13 @@ Working this way is harder and more expensive. The actives still have to earn th
         const tempPassword = `${nameCap}2026!`;
         const password_hash = await bcrypt.hash(tempPassword, 12);
 
-        const memberLimit = parseInt(data.member_limit) || 50;
+        const hasExplicitLimit = data.member_limit !== undefined || data.trial_days !== undefined;
+        let memberLimit = toPositiveIntOrNull(data.member_limit);
+        const trialDays = toPositiveIntOrNull(data.trial_days);
+        if (!hasExplicitLimit) {
+          memberLimit = 50;
+        }
+        // Note: if both memberLimit and trialDays are explicitly null ([No Limit] + [No Limit]), Pre-Setup acts as Free Forever.
         const isHidden = data.is_hidden !== undefined ? !!data.is_hidden : true;
         const isWebSponsor = !!data.is_web_sponsored;
         const isAppSponsor = !!data.is_app_sponsored;
@@ -6486,7 +6702,7 @@ Working this way is harder and more expensive. The actives still have to earn th
             id, business_name, contact_name, phone, public_phone, public_email,
             website, review_url, rating_platform, order_url, logo_url, cover_photo_url, promo_description,
             business_presence, business_category, welcome_promo_code, welcome_offer_text, is_multi_location,
-            subscription_tier, member_limit, status, application_status, is_hidden, is_presetup, is_claimed,
+            subscription_tier, member_limit, trial_days, status, application_status, is_hidden, is_presetup, is_claimed,
             temp_password_plain, is_web_sponsored, web_sponsored_until,
             is_app_sponsored, app_sponsored_until, is_fullpage_sponsored, fullpage_sponsored_until,
             created_at, updated_at
@@ -6494,7 +6710,7 @@ Working this way is harder and more expensive. The actives still have to earn th
             gen_random_uuid()::text, ${data.business_name.trim()}, ${data.contact_name ? data.contact_name.trim() : 'Store Owner'}, ${data.phone ? data.phone.trim() : null}, ${data.public_phone ? data.public_phone.trim() : null}, ${data.public_email ? data.public_email.trim().toLowerCase() : null},
             ${data.website ? data.website.trim() : ''}, ${data.review_url ? data.review_url.trim() : null}, ${detectedPlatform}, ${data.order_url ? data.order_url.trim() : null}, ${finalLogoUrl}, ${finalCoverUrl}, ${data.promo_description || null},
             'hybrid', ${data.business_category}, ${welcomePromoCode}, ${data.welcome_offer_text.trim()}, ${isMultiLoc},
-            'presetup_50', ${memberLimit}, 'active', 'approved', ${isHidden}, true, false,
+            'presetup_50', ${memberLimit}, ${trialDays}, 'active', 'approved', ${isHidden}, true, false,
             ${tempPassword}, ${isWebSponsor}, ${isWebSponsor ? sponsorUntil : null},
             ${isAppSponsor}, ${isAppSponsor ? sponsorUntil : null}, ${isFullpageSponsor}, ${isFullpageSponsor ? sponsorUntil : null},
             NOW(), NOW()
@@ -6617,7 +6833,8 @@ Working this way is harder and more expensive. The actives still have to earn th
             m.declined_at, m.subscription_started_at, m.next_billing_date, m.is_multi_location,
             m.status, m.is_hidden, m.subscription_tier, m.member_limit, m.billing_cycle, m.billing_status,
             m.application_status, m.stripe_customer_id, m.stripe_payment_method_id, m.stripe_subscription_id,
-            m.billing_starts_at_member_count, m.created_at, m.updated_at, m.is_presetup, m.is_claimed,
+            m.billing_starts_at_member_count, m.trial_days, m.trial_ends_at, m.trial_warning_sent_at, m.trial_paused_reason,
+            m.created_at, m.updated_at, m.is_presetup, m.is_claimed,
             m.temp_password_plain, m.presetup_claimed_at, m.is_app_sponsored, m.app_sponsored_until,
             m.is_web_sponsored, m.web_sponsored_until, m.is_fullpage_sponsored, m.fullpage_sponsored_until,
             m.stripe_web_sponsor_subscription_id, m.stripe_app_sponsor_subscription_id,
@@ -6637,7 +6854,7 @@ Working this way is harder and more expensive. The actives still have to earn th
           WHERE m.is_presetup = true
           ORDER BY m.created_at DESC
         `;
-        const formattedRows = rows.map(m => formatMerchantImages(m, req));
+        const formattedRows = sortMerchantsByTrialUrgency(rows.map(m => formatMerchantImages(m, req)));
         return send(res, 200, { success: true, data: formattedRows });
       } catch (err) {
         console.error('Error fetching pre-setup merchants:', err);
@@ -6690,7 +6907,8 @@ Working this way is harder and more expensive. The actives still have to earn th
       const data = req.body || {};
       try {
         const [merchant] = await sql`
-          SELECT id, business_name, is_presetup FROM "Merchant" WHERE id = ${merchantId} LIMIT 1
+          SELECT id, business_name, is_presetup, is_claimed, presetup_claimed_at, member_limit, trial_days, trial_ends_at, trial_paused_reason
+          FROM "Merchant" WHERE id = ${merchantId} LIMIT 1
         `;
         if (!merchant) return send(res, 404, { success: false, error: 'Merchant not found' });
         if (!merchant.is_presetup) return send(res, 400, { success: false, error: 'Not a pre-setup merchant' });
@@ -6732,8 +6950,26 @@ Working this way is harder and more expensive. The actives still have to earn th
         const stateVal = data.state ? data.state.trim().toUpperCase() : null;
         const postalCodeVal = (data.zip && data.zip.trim()) ? data.zip.trim() : null;
         const isMultiLoc = !addressVal;
-        const memberLimit = data.member_limit !== undefined ? (parseInt(data.member_limit) || 50) : undefined;
-        const isHidden = data.is_hidden !== undefined ? !!data.is_hidden : undefined;
+        const memberLimit = data.member_limit !== undefined ? toPositiveIntOrNull(data.member_limit) : merchant.member_limit;
+        const trialDays = data.trial_days !== undefined ? toPositiveIntOrNull(data.trial_days) : merchant.trial_days;
+        // Note: both null is allowed on Pre-Setup ([No Limit] + [No Limit] = Free Forever).
+        let nextTrialEndsAt = merchant.trial_ends_at;
+        if (data.trial_days !== undefined) {
+          if (!trialDays) nextTrialEndsAt = null;
+          else if (merchant.is_claimed) {
+            const anchorMs = merchant.presetup_claimed_at ? new Date(merchant.presetup_claimed_at).getTime() : Date.now();
+            nextTrialEndsAt = new Date(anchorMs + trialDays * 86400000);
+          } else {
+            nextTrialEndsAt = null;
+          }
+        }
+        const [cntRow] = await sql`SELECT COUNT(*)::int as cnt FROM "MerchantMember" WHERE merchant_id = ${merchantId}`;
+        const curCnt = cntRow ? cntRow.cnt : 0;
+        const stillWithinMembers = !memberLimit || curCnt < memberLimit;
+        const stillWithinDays = !nextTrialEndsAt || new Date(nextTrialEndsAt) > new Date();
+        const stillWithinTerms = Boolean(stillWithinMembers && stillWithinDays);
+        const shouldUnpause = Boolean(merchant.trial_paused_reason && stillWithinTerms);
+        const isHidden = data.is_hidden !== undefined ? !!data.is_hidden : (shouldUnpause && merchant.is_claimed ? false : undefined);
         const isWebSponsor = data.is_web_sponsored !== undefined ? !!data.is_web_sponsored : undefined;
         const isAppSponsor = data.is_app_sponsored !== undefined ? !!data.is_app_sponsored : undefined;
         const isFullpageSponsor = data.is_fullpage_sponsored !== undefined ? !!data.is_fullpage_sponsored : undefined;
@@ -6758,7 +6994,11 @@ Working this way is harder and more expensive. The actives still have to earn th
             cover_photo_url = CASE WHEN ${sanitizedCover !== undefined} THEN ${sanitizedCover} ELSE cover_photo_url END,
             promo_description = ${data.promo_description || null},
             is_multi_location = ${isMultiLoc},
-            member_limit = COALESCE(${memberLimit}, member_limit),
+            member_limit = ${memberLimit},
+            trial_days = ${trialDays},
+            trial_ends_at = ${nextTrialEndsAt},
+            trial_warning_sent_at = CASE WHEN ${stillWithinTerms} THEN NULL ELSE trial_warning_sent_at END,
+            trial_paused_reason = CASE WHEN ${shouldUnpause} THEN NULL ELSE trial_paused_reason END,
             is_hidden = COALESCE(${isHidden}, is_hidden),
             is_web_sponsored = COALESCE(${isWebSponsor}, is_web_sponsored),
             is_app_sponsored = COALESCE(${isAppSponsor}, is_app_sponsored),
@@ -6766,6 +7006,9 @@ Working this way is harder and more expensive. The actives still have to earn th
             updated_at = NOW()
           WHERE id = ${merchantId}
         `;
+        if (shouldUnpause && !isHidden) {
+          await notifyIndexNowForMerchant(sql, merchantId);
+        }
 
         // 2. Update Location (only re-geocode when address/city/state/zip actually changed)
         const [loc] = await sql`SELECT id, address, city, state, postal_code, latitude, longitude, geocode_precision FROM "MerchantLocation" WHERE merchant_id = ${merchantId} LIMIT 1`;
@@ -7642,9 +7885,13 @@ Working this way is harder and more expensive. The actives still have to earn th
 
       let code;
       const chars = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+      let memberLimit = null;
+      let trialDays = null;
       if (type === 'extended_trial') {
-        if (!data.custom_code || !data.member_limit || !data.expires_in_days) {
-          return send(res, 400, { success: false, error: 'Missing required promo code fields' });
+        memberLimit = toPositiveIntOrNull(data.member_limit);
+        trialDays = toPositiveIntOrNull(data.trial_days);
+        if (!data.custom_code || !data.expires_in_days || (!memberLimit && !trialDays)) {
+          return send(res, 400, { success: false, error: 'Custom code, signup window days, and at least one of Free Members or Free Trial Days are required.' });
         }
         code = data.custom_code.trim().toUpperCase().replace(/\s+/g, '-');
       } else {
@@ -7655,7 +7902,6 @@ Working this way is harder and more expensive. The actives still have to earn th
 
       const days = parseInt(data.expires_in_days) || 30;
       const expiresAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
-      const memberLimit = type === 'extended_trial' ? parseInt(data.member_limit) : null;
 
       const existing = await sql`SELECT id, expires_at FROM "AdminAccessCode" WHERE code = ${code}`;
       if (existing.length > 0) {
@@ -7669,21 +7915,22 @@ Working this way is harder and more expensive. The actives still have to earn th
           UPDATE "AdminAccessCode" 
           SET label = ${label}, 
               type = ${type}, 
-              member_limit = ${memberLimit}, 
+              member_limit = ${memberLimit},
+              trial_days = ${trialDays},
               expires_at = ${expiresAt},
               use_count = 0,
               used = false,
               created_at = NOW()
           WHERE id = ${existing[0].id}
         `;
-        return send(res, 201, { success: true, data: { code, label, type, member_limit: memberLimit, expires_at: expiresAt } });
+        return send(res, 201, { success: true, data: { code, label, type, member_limit: memberLimit, trial_days: trialDays, expires_at: expiresAt } });
       }
 
       await sql`
-        INSERT INTO "AdminAccessCode" (code, label, type, member_limit, expires_at)
-        VALUES (${code}, ${label}, ${type}, ${memberLimit}, ${expiresAt})
+        INSERT INTO "AdminAccessCode" (code, label, type, member_limit, trial_days, expires_at)
+        VALUES (${code}, ${label}, ${type}, ${memberLimit}, ${trialDays}, ${expiresAt})
       `;
-      return send(res, 201, { success: true, data: { code, label, type, member_limit: memberLimit, expires_at: expiresAt } });
+      return send(res, 201, { success: true, data: { code, label, type, member_limit: memberLimit, trial_days: trialDays, expires_at: expiresAt } });
     }
 
     // ── GET /api/v1/admin/access-codes — List all codes
@@ -7693,7 +7940,7 @@ Working this way is harder and more expensive. The actives still have to earn th
       }
       const now = new Date();
       const codes = await sql`
-        SELECT ac.id, ac.code, ac.label, ac.type, ac.member_limit, ac.used, ac.used_by, ac.used_at, ac.expires_at, ac.created_at, ac.use_count,
+        SELECT ac.id, ac.code, ac.label, ac.type, ac.member_limit, ac.trial_days, ac.used, ac.used_by, ac.used_at, ac.expires_at, ac.created_at, ac.use_count,
                m.business_name as used_by_name
         FROM "AdminAccessCode" ac
         LEFT JOIN "Merchant" m ON m.id = ac.used_by
@@ -7725,7 +7972,7 @@ Working this way is harder and more expensive. The actives still have to earn th
       if (!code.trim()) return send(res, 400, { success: false, error: 'Code is required.' });
 
       const [ac] = await sql`
-        SELECT id, code, type, member_limit, used, expires_at
+        SELECT id, code, type, member_limit, trial_days, used, expires_at
         FROM "AdminAccessCode"
         WHERE UPPER(code) = UPPER(${code.trim()})
           AND (expires_at IS NULL OR expires_at > NOW())
@@ -7739,7 +7986,7 @@ Working this way is harder and more expensive. The actives still have to earn th
       if (ac.type === 'pouf' && ac.used) {
         return send(res, 404, { success: false, error: 'This Pay Once Use Forever code has already been used.' });
       }
-      return send(res, 200, { success: true, data: { type: ac.type, member_limit: ac.member_limit, code: ac.code } });
+      return send(res, 200, { success: true, data: { type: ac.type, member_limit: ac.member_limit, trial_days: ac.trial_days || null, code: ac.code } });
     }
 
     // ── GET /api/v1/admin/access-codes/:id/merchants — Merchants who used a promo code
@@ -7794,7 +8041,7 @@ Working this way is harder and more expensive. The actives still have to earn th
           SELECT m.id, m.business_name, m.contact_name, m.phone, m.website, m.business_category,
                  m.business_presence, m.subscription_tier, m.application_status, m.application_notes,
                  m.billing_status, m.stripe_subscription_id,
-                 m.billing_starts_at_member_count, m.stripe_customer_id, m.stripe_payment_method_id,
+                 m.billing_starts_at_member_count, m.trial_days, m.trial_ends_at, m.stripe_customer_id, m.stripe_payment_method_id,
                  m.welcome_offer_text, m.welcome_promo_code, m.promo_code,
                  CASE
                    WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
@@ -7816,7 +8063,7 @@ Working this way is harder and more expensive. The actives still have to earn th
           SELECT m.id, m.business_name, m.contact_name, m.phone, m.website, m.business_category,
                  m.business_presence, m.subscription_tier, m.application_status, m.application_notes,
                  m.billing_status, m.stripe_subscription_id,
-                 m.billing_starts_at_member_count, m.stripe_customer_id, m.stripe_payment_method_id,
+                 m.billing_starts_at_member_count, m.trial_days, m.trial_ends_at, m.stripe_customer_id, m.stripe_payment_method_id,
                  m.welcome_offer_text, m.welcome_promo_code, m.promo_code,
                  CASE
                    WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
@@ -7864,8 +8111,9 @@ Working this way is harder and more expensive. The actives still have to earn th
         if (ac && ac.type === 'pouf') isPouf = true;
       }
 
-      // Only create subscription/invoice immediately if no promo billing delay
-      if (!merchant.billing_starts_at_member_count && merchant.subscription_tier !== 'free_for_life') {
+      // Only create subscription/invoice immediately if no promo billing delay (members OR days)
+      const hasPromoDelay = Boolean(merchant.billing_starts_at_member_count || toPositiveIntOrNull(merchant.trial_days));
+      if (!hasPromoDelay && merchant.subscription_tier !== 'free_for_life') {
         // Check prerequisites and surface a warning if anything is missing
         if (!merchant.stripe_customer_id || !merchant.stripe_payment_method_id) {
           billingWarning = !merchant.stripe_customer_id
@@ -7947,6 +8195,10 @@ Working this way is harder and more expensive. The actives still have to earn th
       }
 
       const finalBillingCycle = isPouf ? 'lifetime' : merchant.billing_cycle;
+      const approvalTrialDays = toPositiveIntOrNull(merchant.trial_days);
+      const approvalTrialEndsAt = (!isPouf && merchant.subscription_tier !== 'free_for_life' && approvalTrialDays)
+        ? new Date(Date.now() + approvalTrialDays * 86400000)
+        : null;
 
       await sql`
         UPDATE "Merchant"
@@ -7957,6 +8209,7 @@ Working this way is harder and more expensive. The actives still have to earn th
             stripe_subscription_id = ${stripeSubscriptionId},
             subscription_started_at = ${(stripeSubscriptionId || isPouf) ? new Date() : null},
             next_billing_date = ${stripeCurrentPeriodEnd ? new Date(stripeCurrentPeriodEnd * 1000) : (stripeSubscriptionId ? new Date(Date.now() + 30 * 24 * 60 * 60 * 1000) : null)},
+            trial_ends_at = COALESCE(trial_ends_at, ${approvalTrialEndsAt}),
             updated_at = NOW()
         WHERE id = ${merchantId}
       `;
@@ -7972,10 +8225,10 @@ Working this way is harder and more expensive. The actives still have to earn th
           emailObj.sender = { name: 'Perkfinity', email: 'support@perkfinity.net' };
           emailObj.to = [{ email: merchant.contact_email }];
           emailObj.subject = `🎉 Welcome to Perkfinity, ${merchant.business_name}! Your application is approved.`;
-          const billingNote = merchant.billing_starts_at_member_count
-            ? `Your card will be charged once you reach <strong>${merchant.billing_starts_at_member_count} members</strong> via your promo arrangement.`
+          const billingNote = hasPromoDelay
+            ? `Your card will be charged once your promo trial completes (${formatTrialTerms(merchant)}).`
             : stripeSubscriptionId
-              ? `Your subscription is now active and your card on file will be billed monthly.`
+              ? `Your subscription is now active and your card on file will be billed automatically.`
               : `Your account is now active. Our team will be in touch regarding your billing setup.`;
           emailObj.htmlContent = `<div style="font-family:'Helvetica Neue',Arial,sans-serif;max-width:520px;margin:0 auto;"><div style="background:linear-gradient(135deg,#5b3fa5,#7c5cbf);padding:28px 24px;text-align:center;"><div style="color:#fff;font-size:24px;font-weight:800;">Perkfinity</div></div><div style="padding:28px 24px;"><div style="font-size:20px;font-weight:700;color:#5b3fa5;margin-bottom:16px;">🎉 You're approved, ${merchant.business_name}!</div><p style="font-size:15px;color:#555;line-height:1.6;">Your brand is now live on Perkfinity. Members can discover your offers at <a href="https://perkfinity.net/codes">perkfinity.net/codes</a>.</p><p style="font-size:14px;color:#555;">${billingNote}</p><p style="font-size:15px;color:#555;">Log in to your dashboard at <a href="https://perkfinity.net/login.html">perkfinity.net/login.html</a> to manage campaigns and view your member growth.</p></div></div>`;
           await emailApi.sendTransacEmail(emailObj);
@@ -8040,6 +8293,10 @@ Working this way is harder and more expensive. The actives still have to earn th
             stripe_subscription_id = null,
             stripe_payment_method_id = null,
             billing_starts_at_member_count = null,
+            trial_days = null,
+            trial_ends_at = null,
+            trial_warning_sent_at = null,
+            trial_paused_reason = null,
             member_limit = null,
             billing_cycle = 'monthly',
             updated_at = NOW()
@@ -8654,12 +8911,18 @@ Working this way is harder and more expensive. The actives still have to earn th
             next_billing_date     = ${nextBilling},
             subscription_started_at = COALESCE(subscription_started_at, NOW()),
             billing_starts_at_member_count = NULL,
+            trial_days            = NULL,
+            trial_ends_at         = NULL,
+            trial_warning_sent_at = NULL,
+            trial_paused_reason   = NULL,
+            is_hidden             = false,
             member_cap_notified   = false,
             cap_block_count       = 0,
             account_blocked       = false,
             updated_at            = NOW()
         WHERE id = ${merchant_id}
       `;
+      await notifyIndexNowForMerchant(sql, merchant_id);
 
       // Start commission clock for any attributed contractor rep if not already started
       await sql`
@@ -8956,7 +9219,8 @@ Working this way is harder and more expensive. The actives still have to earn th
                stripe_fullpage_sponsor_subscription_id, subscription_started_at,
                next_billing_date, member_limit, promo_code, created_at, updated_at,
                payment_failed_at, payment_failure_reminder_count,
-               billing_starts_at_member_count, application_status, business_presence,
+               billing_starts_at_member_count, trial_days, trial_ends_at, trial_warning_sent_at, trial_paused_reason,
+               is_presetup, application_status, business_presence,
                billing_cycle, is_web_sponsored, is_app_sponsored, web_sponsored_until, app_sponsored_until,
                CASE
                  WHEN promo_banner_url IS NULL OR promo_banner_url = '' THEN NULL
@@ -8993,10 +9257,11 @@ Working this way is harder and more expensive. The actives still have to earn th
         success: true,
         data: {
           tier: merchant.subscription_tier,
+          is_presetup: Boolean(merchant.is_presetup),
           billing_status: merchant.billing_status || 'none',
           account_blocked: merchant.account_blocked || false,
           member_count: countRow?.cnt || 0,
-          member_limit: merchant.member_limit || 100,
+          member_limit: merchant.member_limit ?? ((!merchant.is_presetup && !merchant.trial_days && ['trial', 'free'].includes(merchant.subscription_tier)) ? 100 : null),
           subscription_started_at: merchant.subscription_started_at,
           next_billing_date: merchant.next_billing_date,
           created_at: merchant.created_at,
@@ -9021,6 +9286,9 @@ Working this way is harder and more expensive. The actives still have to earn th
           promo_description: merchant.promo_description || null,
           payment_failed_at: merchant.payment_failed_at || null,
           billing_starts_at_member_count: merchant.billing_starts_at_member_count || null,
+          trial_days: merchant.trial_days || null,
+          trial_ends_at: merchant.trial_ends_at || null,
+          trial_paused_reason: merchant.trial_paused_reason || null,
           application_status: merchant.application_status || null,
           business_presence: merchant.business_presence || 'physical',
           billing_cycle: merchant.billing_cycle || 'monthly',
@@ -9438,7 +9706,7 @@ Working this way is harder and more expensive. The actives still have to earn th
       const [merchant] = await sql`
         SELECT id, subscription_tier, is_presetup, billing_status, account_blocked,
                stripe_customer_id, stripe_payment_method_id, stripe_subscription_id,
-               billing_starts_at_member_count, billing_cycle
+               billing_starts_at_member_count, trial_days, trial_ends_at, billing_cycle
         FROM "Merchant" WHERE id = ${merchantId} LIMIT 1
       `;
       if (!merchant) return send(res, 404, { success: false, error: 'Merchant not found' });
@@ -9464,10 +9732,16 @@ Working this way is harder and more expensive. The actives still have to earn th
                 member_cap_notified = false,
                 cap_block_count = 0,
                 billing_starts_at_member_count = NULL,
+                trial_days = NULL,
+                trial_ends_at = NULL,
+                trial_warning_sent_at = NULL,
+                trial_paused_reason = NULL,
+                is_hidden = false,
                 account_blocked = false,
                 updated_at = NOW()
             WHERE id = ${merchantId}
           `;
+          await notifyIndexNowForMerchant(sql, merchantId);
           return send(res, 200, { success: true, upgraded_tier: 'free_for_life', message: 'Free For Life plan activated!' });
         } else if (ac.type === 'pouf') {
           if (ac.used) return send(res, 400, { success: false, error: 'This Pay Once Use Forever code has already been used.' });
@@ -9487,7 +9761,7 @@ Working this way is harder and more expensive. The actives still have to earn th
 
       const currentTier = merchant.subscription_tier;
       const hasActiveSubscription = !!merchant.stripe_subscription_id && merchant.billing_status === 'active';
-      const isPromoPhase = !!merchant.billing_starts_at_member_count;
+      const isPromoPhase = !!(merchant.billing_starts_at_member_count || merchant.trial_ends_at || merchant.trial_days);
       const isTrialTier = ['trial', 'free', 'free_for_life', 'presetup_50'].includes(currentTier) || merchant.is_presetup;
 
       // Validate upgrade direction for online tiers
@@ -9562,12 +9836,18 @@ Working this way is harder and more expensive. The actives still have to earn th
                 cap_block_count               = 0,
                 stripe_subscription_id         = ${subscription.id},
                 billing_starts_at_member_count = NULL,
+                trial_days                     = NULL,
+                trial_ends_at                  = NULL,
+                trial_warning_sent_at          = NULL,
+                trial_paused_reason            = NULL,
+                is_hidden                      = false,
                 account_blocked                = false,
                 subscription_started_at        = NOW(),
                 next_billing_date              = ${new Date((subscription.current_period_end || subscription.items?.data?.[0]?.current_period_end) * 1000)},
                 updated_at                     = NOW()
             WHERE id = ${merchantId}
           `;
+          await notifyIndexNowForMerchant(sql, merchantId);
           console.log(`[Upgrade] Merchant ${merchantId} upgraded from '${currentTier}' to '${target_tier}' (${requestedCycle}) — new subscription ${subscription.id}`);
           return send(res, 200, { success: true, message: `Upgraded to ${target_tier}! Billing starts today.` });
         }
@@ -9618,11 +9898,11 @@ Working this way is harder and more expensive. The actives still have to earn th
       if (payload.merchantId !== merchantId) return send(res, 403, { success: false, error: 'Forbidden' });
 
       const [merchant] = await sql`
-        SELECT id, subscription_tier, billing_starts_at_member_count, stripe_subscription_id
+        SELECT id, subscription_tier, billing_starts_at_member_count, trial_days, trial_ends_at, stripe_subscription_id
         FROM "Merchant" WHERE id = ${merchantId} LIMIT 1
       `;
       if (!merchant) return send(res, 404, { success: false, error: 'Merchant not found' });
-      if (!merchant.billing_starts_at_member_count) {
+      if (!merchant.billing_starts_at_member_count && !merchant.trial_ends_at && !merchant.trial_days) {
         return send(res, 400, { success: false, error: 'No promo billing threshold found. Use /billing/cancel for active subscriptions.' });
       }
       if (merchant.stripe_subscription_id) {
@@ -9635,6 +9915,8 @@ Working this way is harder and more expensive. The actives still have to earn th
             account_blocked                = true,
             cancelled_at                   = NOW(),
             billing_starts_at_member_count = NULL,
+            trial_days                     = NULL,
+            trial_ends_at                  = NULL,
             updated_at                     = NOW()
         WHERE id = ${merchantId}
       `;
