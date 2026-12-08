@@ -156,7 +156,7 @@ module.exports = async (req, res) => {
         // ── Step 1: Delete Stripe customer (removes saved card permanently) ──
         if (staleMerchant.stripe_customer_id && stripeClient) {
           try {
-            await stripeClient.customers.delete(staleMerchant.stripe_customer_id);
+            await stripeClient.customers.del(staleMerchant.stripe_customer_id);
             console.log(`💳 Stripe customer deleted: ${staleMerchant.stripe_customer_id}`);
           } catch (stripeErr) {
             // Non-fatal: Stripe customer may already be deleted, continue

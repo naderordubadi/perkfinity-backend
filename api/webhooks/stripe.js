@@ -17,6 +17,20 @@
 const Stripe = require('stripe');
 const { neon } = require('@neondatabase/serverless');
 
+function resolveStripeSubscriptionPeriodEnd(sub, billingCycle = 'monthly') {
+  const rawSec = Number(sub?.current_period_end || sub?.items?.data?.[0]?.current_period_end || 0);
+  if (Number.isFinite(rawSec) && rawSec > 0) {
+    return new Date(rawSec * 1000);
+  }
+  const fallback = new Date();
+  if (String(billingCycle || '').toLowerCase() === 'annual') {
+    fallback.setFullYear(fallback.getFullYear() + 1);
+  } else {
+    fallback.setMonth(fallback.getMonth() + 1);
+  }
+  return fallback;
+}
+
 module.exports = async (req, res) => {
   // Only accept POST
   if (req.method === 'OPTIONS') {
@@ -111,12 +125,12 @@ module.exports = async (req, res) => {
 
         if (subscriptionId) {
           const subscription = await stripe.subscriptions.retrieve(subscriptionId);
-          const toTier = session.metadata?.to_tier || null;
-          const toCycle = session.metadata?.billing_cycle || null;
+          const toTier = session.metadata?.to_tier || session.metadata?.tier || null;
+          const toCycle = session.metadata?.billing_cycle || session.metadata?.to_cycle || null;
 
           if (session.metadata?.is_sponsor_purchase === 'true') {
             const sponsorTier = session.metadata?.sponsor_tier;
-            const cpe = new Date((subscription.current_period_end || subscription.items?.data?.[0]?.current_period_end) * 1000);
+            const cpe = resolveStripeSubscriptionPeriodEnd(subscription, 'monthly');
             
             let updateSql;
             if (sponsorTier === 'bundle') {
@@ -125,18 +139,22 @@ module.exports = async (req, res) => {
               updateSql = sql`UPDATE "Merchant" SET is_app_sponsored = true, app_sponsored_until = ${cpe}, stripe_app_sponsor_subscription_id = ${subscriptionId} WHERE id = ${merchantId}`;
             } else if (sponsorTier === 'web') {
               updateSql = sql`UPDATE "Merchant" SET is_web_sponsored = true, web_sponsored_until = ${cpe}, stripe_web_sponsor_subscription_id = ${subscriptionId} WHERE id = ${merchantId}`;
+            } else if (sponsorTier === 'fullpage') {
+              updateSql = sql`UPDATE "Merchant" SET is_fullpage_sponsored = true, fullpage_sponsored_until = ${cpe}, stripe_fullpage_sponsor_subscription_id = ${subscriptionId} WHERE id = ${merchantId}`;
             }
             if (updateSql) await updateSql;
-            console.log(`[Stripe] Merchant ${merchantId} purchased sponsorship via checkout`);
+            console.log(`[Stripe] Merchant ${merchantId} purchased sponsorship (${sponsorTier}) via checkout`);
           } else {
-            const [subMerch] = await sql`SELECT subscription_tier FROM "Merchant" WHERE id = ${merchantId} LIMIT 1`;
+            const [subMerch] = await sql`SELECT subscription_tier, billing_cycle FROM "Merchant" WHERE id = ${merchantId} LIMIT 1`;
+            const rawSubTier = subMerch?.subscription_tier || '';
             const effectiveSubTier = toTier
-              || (subMerch?.subscription_tier === 'presetup_50' || subMerch?.subscription_tier === 'trial' || subMerch?.subscription_tier === 'free' ? 'tier1' : subMerch?.subscription_tier)
-              || 'tier1';
+              || ((rawSubTier === 'presetup_50' || String(rawSubTier).startsWith('presetup')) ? 'online_starter' : (rawSubTier === 'trial' || rawSubTier === 'free' ? 'tier1' : rawSubTier))
+              || 'online_starter';
             const tierLimitMap = {
               tier1: 999999, online_starter: 500, online_growth: 2500, online_scale: 999999,
             };
             const newMemberLimit = tierLimitMap[effectiveSubTier] || null;
+            const nextBillDate = resolveStripeSubscriptionPeriodEnd(subscription, toCycle || subMerch?.billing_cycle || 'monthly');
 
             if (toCycle) {
               // Update merchant to active and change billing cycle
@@ -151,6 +169,10 @@ module.exports = async (req, res) => {
                     trial_warning_sent_at = NULL,
                     trial_paused_reason = NULL,
                     is_hidden = false,
+                    is_claimed = CASE WHEN is_presetup = true THEN true ELSE is_claimed END,
+                    presetup_claimed_at = CASE WHEN is_presetup = true THEN COALESCE(presetup_claimed_at, NOW()) ELSE presetup_claimed_at END,
+                    temp_password_plain = NULL,
+                    onboarding_complete = true,
                     member_cap_notified = false,
                     cap_block_count = 0,
                     stripe_customer_id = ${customerId},
@@ -158,7 +180,7 @@ module.exports = async (req, res) => {
                     billing_status = 'active',
                     account_blocked = false,
                     subscription_started_at = COALESCE(subscription_started_at, NOW()),
-                    next_billing_date = ${new Date((subscription.current_period_end || subscription.items?.data?.[0]?.current_period_end) * 1000)},
+                    next_billing_date = ${nextBillDate},
                     updated_at = NOW()
                 WHERE id = ${merchantId}
               `;
@@ -174,6 +196,10 @@ module.exports = async (req, res) => {
                     trial_warning_sent_at = NULL,
                     trial_paused_reason = NULL,
                     is_hidden = false,
+                    is_claimed = CASE WHEN is_presetup = true THEN true ELSE is_claimed END,
+                    presetup_claimed_at = CASE WHEN is_presetup = true THEN COALESCE(presetup_claimed_at, NOW()) ELSE presetup_claimed_at END,
+                    temp_password_plain = NULL,
+                    onboarding_complete = true,
                     member_cap_notified = false,
                     cap_block_count = 0,
                     stripe_customer_id = ${customerId},
@@ -181,11 +207,21 @@ module.exports = async (req, res) => {
                     billing_status = 'active',
                     account_blocked = false,
                     subscription_started_at = COALESCE(subscription_started_at, NOW()),
-                    next_billing_date = ${new Date((subscription.current_period_end || subscription.items?.data?.[0]?.current_period_end) * 1000)},
+                    next_billing_date = ${nextBillDate},
                     updated_at = NOW()
                 WHERE id = ${merchantId}
               `;
             }
+            await sql`
+              UPDATE "Campaign"
+              SET status = 'active', updated_at = NOW()
+              WHERE merchant_id = ${merchantId} AND campaign_type = 'initial' AND status = 'expired'
+            `;
+            await sql`
+              UPDATE "ContractorMerchantAttribution"
+              SET commission_start_date = NOW(), updated_at = NOW()
+              WHERE merchant_id = ${merchantId} AND commission_start_date IS NULL
+            `;
             console.log(`[Stripe] Merchant ${merchantId} upgraded to ${toTier || 'active plan'} via checkout`);
           }
         } else if (session.mode === 'payment' && session.metadata?.billing_cycle === 'lifetime') {
@@ -208,11 +244,20 @@ module.exports = async (req, res) => {
                 trial_warning_sent_at = NULL,
                 trial_paused_reason = NULL,
                 is_hidden = false,
+                is_claimed = CASE WHEN is_presetup = true THEN true ELSE is_claimed END,
+                presetup_claimed_at = CASE WHEN is_presetup = true THEN COALESCE(presetup_claimed_at, NOW()) ELSE presetup_claimed_at END,
+                temp_password_plain = NULL,
+                onboarding_complete = true,
                 stripe_customer_id = ${customerId},
                 account_blocked = false,
                 subscription_started_at = COALESCE(subscription_started_at, NOW()),
                 updated_at = NOW()
             WHERE id = ${merchantId}
+          `;
+          await sql`
+            UPDATE "Campaign"
+            SET status = 'active', updated_at = NOW()
+            WHERE merchant_id = ${merchantId} AND campaign_type = 'initial' AND status = 'expired'
           `;
 
           // Record the one-time POUF payment in the Invoice table
@@ -260,12 +305,17 @@ module.exports = async (req, res) => {
           break;
         }
 
-        // Save customer + payment method on the merchant
+        // Save customer + payment method on the merchant without downgrading active/failed/cancelled accounts
+        // or prematurely flipping an unclaimed Pre-Setup (especially 0-day Pay Now) to 'trial' before claim-complete-payment runs
         await sql`
           UPDATE "Merchant"
           SET stripe_customer_id = ${customerId},
               stripe_payment_method_id = ${paymentMethodId},
-              billing_status = 'trial',
+              billing_status = CASE
+                WHEN is_presetup = true AND is_claimed = false THEN COALESCE(billing_status, 'none')
+                WHEN billing_status IS NULL OR billing_status IN ('', 'none', 'trial') THEN 'trial'
+                ELSE billing_status
+              END,
               updated_at = NOW()
           WHERE id = ${merchantId}
         `;
@@ -300,7 +350,11 @@ module.exports = async (req, res) => {
 
         // Find the merchant by stripe_customer_id
         const [merchant] = await sql`
-          SELECT id, business_name, billing_status, account_blocked, stripe_subscription_id, billing_cycle, subscription_tier FROM "Merchant"
+          SELECT id, business_name, billing_status, account_blocked, stripe_subscription_id,
+                 stripe_bundle_sponsor_subscription_id, stripe_app_sponsor_subscription_id,
+                 stripe_web_sponsor_subscription_id, stripe_fullpage_sponsor_subscription_id,
+                 billing_cycle, subscription_tier
+          FROM "Merchant"
           WHERE stripe_customer_id = ${customerId}
           LIMIT 1
         `;
@@ -313,6 +367,14 @@ module.exports = async (req, res) => {
         if (merchant.billing_status === 'deleted') {
           console.log(`[Stripe Webhook] Merchant ${merchant.id} is deleted. Ignoring invoice.payment_succeeded.`);
           break;
+        }
+
+        // First check if subscriptionId already matches a stored sponsorship subscription on this merchant
+        if (subscriptionId) {
+          if (merchant.stripe_bundle_sponsor_subscription_id === subscriptionId) { isSponsorship = true; sponsorTier = 'bundle'; }
+          else if (merchant.stripe_app_sponsor_subscription_id === subscriptionId) { isSponsorship = true; sponsorTier = 'app'; }
+          else if (merchant.stripe_web_sponsor_subscription_id === subscriptionId) { isSponsorship = true; sponsorTier = 'web'; }
+          else if (merchant.stripe_fullpage_sponsor_subscription_id === subscriptionId) { isSponsorship = true; sponsorTier = 'fullpage'; }
         }
 
         // If merchant is fully blocked (subscription was deleted) and has no active subscription attached,
@@ -331,12 +393,20 @@ module.exports = async (req, res) => {
                 currentPeriodEnd = new Date(cpe * 1000);
               }
 
-              // Check if this subscription is for sponsorship
-              for (const item of sub.items?.data || []) {
-                const pId = item.price.id;
-                if (pId === process.env.STRIPE_SPONSOR_WEB_PRICE_ID) { isSponsorship = true; sponsorTier = 'web'; break; }
-                if (pId === process.env.STRIPE_SPONSOR_APP_PRICE_ID) { isSponsorship = true; sponsorTier = 'app'; break; }
-                if (pId === process.env.STRIPE_SPONSOR_BUNDLE_PRICE_ID) { isSponsorship = true; sponsorTier = 'bundle'; break; }
+              // Check if this subscription is for sponsorship (guarding pId so unset env vars never false-match)
+              if (!isSponsorship) {
+                for (const item of sub.items?.data || []) {
+                  const pId = item?.price?.id;
+                  if (!pId) continue;
+                  if (process.env.STRIPE_SPONSOR_WEB_PRICE_ID && pId === process.env.STRIPE_SPONSOR_WEB_PRICE_ID) { isSponsorship = true; sponsorTier = 'web'; break; }
+                  if (process.env.STRIPE_SPONSOR_APP_PRICE_ID && pId === process.env.STRIPE_SPONSOR_APP_PRICE_ID) { isSponsorship = true; sponsorTier = 'app'; break; }
+                  if (process.env.STRIPE_SPONSOR_BUNDLE_PRICE_ID && pId === process.env.STRIPE_SPONSOR_BUNDLE_PRICE_ID) { isSponsorship = true; sponsorTier = 'bundle'; break; }
+                  if (process.env.STRIPE_SPONSOR_FULLPAGE_PRICE_ID && pId === process.env.STRIPE_SPONSOR_FULLPAGE_PRICE_ID) { isSponsorship = true; sponsorTier = 'fullpage'; break; }
+                }
+                if (!isSponsorship && sub.metadata?.is_sponsor_purchase === 'true' && sub.metadata?.sponsor_tier) {
+                  isSponsorship = true;
+                  sponsorTier = sub.metadata.sponsor_tier;
+                }
               }
             } catch (e) {
               console.error('Failed to fetch subscription for webhook:', e);
@@ -358,6 +428,8 @@ module.exports = async (req, res) => {
               updateSql = sql`UPDATE "Merchant" SET is_app_sponsored = true, app_sponsored_until = ${currentPeriodEnd}, stripe_app_sponsor_subscription_id = COALESCE(stripe_app_sponsor_subscription_id, ${activeSubId}) WHERE id = ${merchant.id}`;
             } else if (sponsorTier === 'web') {
               updateSql = sql`UPDATE "Merchant" SET is_web_sponsored = true, web_sponsored_until = ${currentPeriodEnd}, stripe_web_sponsor_subscription_id = COALESCE(stripe_web_sponsor_subscription_id, ${activeSubId}) WHERE id = ${merchant.id}`;
+            } else if (sponsorTier === 'fullpage') {
+              updateSql = sql`UPDATE "Merchant" SET is_fullpage_sponsored = true, fullpage_sponsored_until = ${currentPeriodEnd}, stripe_fullpage_sponsor_subscription_id = COALESCE(stripe_fullpage_sponsor_subscription_id, ${activeSubId}) WHERE id = ${merchant.id}`;
             }
             if (updateSql) await updateSql;
             console.log(`[Stripe] Sponsorship invoice paid for merchant ${merchant.id}, tier: ${sponsorTier}`);
@@ -367,10 +439,19 @@ module.exports = async (req, res) => {
                 UPDATE "Merchant"
                 SET billing_status = 'active',
                     account_blocked = false,
+                    is_hidden = false,
+                    trial_paused_reason = NULL,
+                    payment_failed_at = NULL,
+                    payment_failure_reminder_count = 0,
                     cancelled_at = NULL,
                     next_billing_date = ${currentPeriodEnd},
                     updated_at = NOW()
                 WHERE id = ${merchant.id}
+              `;
+              await sql`
+                UPDATE "Campaign"
+                SET status = 'active', updated_at = NOW()
+                WHERE merchant_id = ${merchant.id} AND campaign_type = 'initial' AND status = 'expired'
               `;
             }
             console.log(`[Stripe] Merchant ${merchant.id} invoice succeeded. Active until ${currentPeriodEnd}`);
@@ -427,7 +508,8 @@ module.exports = async (req, res) => {
         const customerId = invoice.customer;
 
         const [merchant] = await sql`
-          SELECT id, business_name, billing_status FROM "Merchant"
+          SELECT id, business_name, billing_status, account_blocked, stripe_subscription_id, is_presetup, is_claimed
+          FROM "Merchant"
           WHERE stripe_customer_id = ${customerId}
           LIMIT 1
         `;
@@ -436,6 +518,13 @@ module.exports = async (req, res) => {
 
         if (merchant.billing_status === 'deleted') {
           console.log(`[Stripe Webhook] Merchant ${merchant.id} is deleted. Ignoring invoice.payment_failed.`);
+          break;
+        }
+
+        // Ignore aborted synchronous error_if_incomplete creation attempts on unclaimed Pre-Setups or active free trials
+        // (nightly cron and legacy cap triggers already set billing_status='payment_failed' and account_blocked=true synchronously)
+        if (!merchant.stripe_subscription_id && !merchant.account_blocked) {
+          console.log(`[Stripe Webhook] Ignoring invoice.payment_failed for merchant ${merchant.id} with no active subscription (synchronous creation attempt aborted cleanly).`);
           break;
         }
 
@@ -461,7 +550,10 @@ module.exports = async (req, res) => {
         const customerId = subscription.customer;
 
         const [merchant] = await sql`
-          SELECT id, business_name, billing_status FROM "Merchant"
+          SELECT id, business_name, billing_status, stripe_subscription_id,
+                 stripe_bundle_sponsor_subscription_id, stripe_app_sponsor_subscription_id,
+                 stripe_web_sponsor_subscription_id, stripe_fullpage_sponsor_subscription_id
+          FROM "Merchant"
           WHERE stripe_customer_id = ${customerId}
           LIMIT 1
         `;
@@ -473,6 +565,20 @@ module.exports = async (req, res) => {
 
         if (merchant.billing_status === 'deleted') {
           console.log(`[Stripe Webhook] Merchant ${merchant.id} is deleted. Ignoring customer.subscription.updated.`);
+          break;
+        }
+
+        // Only update main store billing_status when this event is for the merchant's primary platform subscription
+        // (canceling a Web/App/Bundle/Full-Page sponsorship add-on must never mark the main store pending_cancellation)
+        const isKnownSponsorSub = [
+          merchant.stripe_bundle_sponsor_subscription_id,
+          merchant.stripe_app_sponsor_subscription_id,
+          merchant.stripe_web_sponsor_subscription_id,
+          merchant.stripe_fullpage_sponsor_subscription_id
+        ].filter(Boolean).includes(subscription.id) || subscription.metadata?.is_sponsor_purchase === 'true';
+
+        if (isKnownSponsorSub || !merchant.stripe_subscription_id || merchant.stripe_subscription_id !== subscription.id) {
+          console.log(`[Stripe Webhook] Ignoring customer.subscription.updated for non-primary subscription ${subscription.id} on merchant ${merchant.id}.`);
           break;
         }
 
@@ -513,7 +619,10 @@ module.exports = async (req, res) => {
         const subscriptionId = subscription.id;
 
         const [merchant] = await sql`
-          SELECT id, business_name, billing_status, stripe_subscription_id, stripe_bundle_sponsor_subscription_id, stripe_app_sponsor_subscription_id, stripe_web_sponsor_subscription_id FROM "Merchant"
+          SELECT id, business_name, billing_status, stripe_subscription_id,
+                 stripe_bundle_sponsor_subscription_id, stripe_app_sponsor_subscription_id,
+                 stripe_web_sponsor_subscription_id, stripe_fullpage_sponsor_subscription_id
+          FROM "Merchant"
           WHERE stripe_customer_id = ${customerId}
           LIMIT 1
         `;
@@ -524,6 +633,9 @@ module.exports = async (req, res) => {
           console.log(`[Stripe Webhook] Merchant ${merchant.id} is deleted. Ignoring customer.subscription.deleted.`);
           break;
         }
+
+        const deletedItemPriceIds = (subscription.items?.data || []).map(it => it?.price?.id).filter(Boolean);
+        const matchesFullpagePrice = Boolean(process.env.STRIPE_SPONSOR_FULLPAGE_PRICE_ID && deletedItemPriceIds.includes(process.env.STRIPE_SPONSOR_FULLPAGE_PRICE_ID));
 
         if (merchant.stripe_bundle_sponsor_subscription_id === subscriptionId) {
           // It's the bundle sponsor subscription being deleted
@@ -560,12 +672,24 @@ module.exports = async (req, res) => {
             WHERE id = ${merchant.id}
           `;
           console.log(`[Stripe] Merchant ${merchant.id} (${merchant.business_name}) — web sponsor subscription deleted`);
-        } else if (merchant.stripe_subscription_id === subscriptionId || !merchant.stripe_subscription_id) {
-          // ═══ FULL BLOCK ═══
+        } else if (merchant.stripe_fullpage_sponsor_subscription_id === subscriptionId || matchesFullpagePrice || (subscription.metadata?.is_sponsor_purchase === 'true' && subscription.metadata?.sponsor_tier === 'fullpage')) {
+          // It's the full-page takeover sponsor subscription being deleted
+          await sql`
+            UPDATE "Merchant"
+            SET is_fullpage_sponsored = false,
+                fullpage_sponsored_until = NULL,
+                stripe_fullpage_sponsor_subscription_id = NULL,
+                updated_at = NOW()
+            WHERE id = ${merchant.id}
+          `;
+          console.log(`[Stripe] Merchant ${merchant.id} (${merchant.business_name}) — fullpage sponsor subscription deleted`);
+        } else if (merchant.stripe_subscription_id && merchant.stripe_subscription_id === subscriptionId) {
+          // ═══ FULL BLOCK (strictly when primary platform subscription matches) ═══
           await sql`
             UPDATE "Merchant"
             SET billing_status = 'cancelled',
                 account_blocked = true,
+                is_hidden = true,
                 cancelled_at = NOW(),
                 stripe_subscription_id = NULL,
                 updated_at = NOW()
@@ -575,7 +699,7 @@ module.exports = async (req, res) => {
 
           console.error(`[Stripe] 🚫 FULL BLOCK: Merchant ${merchant.id} (${merchant.business_name}) — main subscription deleted, campaigns deactivated`);
         } else {
-          console.log(`[Stripe] Merchant ${merchant.id} — unknown subscription ${subscriptionId} deleted, ignoring.`);
+          console.log(`[Stripe] Merchant ${merchant.id} — non-primary or unknown subscription ${subscriptionId} deleted, ignoring.`);
         }
         break;
       }

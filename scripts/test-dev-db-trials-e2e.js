@@ -32,8 +32,15 @@ process.env.ADMIN_SECRET = ADMIN_SECRET;
 if (!process.env.JWT_SECRET) process.env.JWT_SECRET = 'dev_jwt_secret_test';
 
 const sql = neon(dbUrl);
+const Stripe = require('stripe');
+const stripeTestClient = (process.env.STRIPE_SECRET_KEY && process.env.STRIPE_SECRET_KEY.startsWith('sk_test_'))
+  ? Stripe(process.env.STRIPE_SECRET_KEY)
+  : null;
 const handler = require('../api/index');
 const { runTrialEnforcement } = require('../api/cron/enforce-trials');
+const { sendTrialAlertEmail } = require('../api/_trial-helpers');
+const capturedE2eEmails = [];
+sendTrialAlertEmail._testCapture = (msg) => capturedE2eEmails.push(msg);
 
 function requestJson(baseUrl, method, urlPath, { headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
@@ -83,7 +90,13 @@ function requestJson(baseUrl, method, urlPath, { headers = {}, body } = {}) {
       ADD COLUMN IF NOT EXISTS "trial_days" INT DEFAULT NULL,
       ADD COLUMN IF NOT EXISTS "trial_ends_at" TIMESTAMPTZ DEFAULT NULL,
       ADD COLUMN IF NOT EXISTS "trial_warning_sent_at" TIMESTAMPTZ DEFAULT NULL,
-      ADD COLUMN IF NOT EXISTS "trial_paused_reason" TEXT DEFAULT NULL
+      ADD COLUMN IF NOT EXISTS "trial_paused_reason" TEXT DEFAULT NULL,
+      ADD COLUMN IF NOT EXISTS "require_card_on_claim" BOOLEAN NOT NULL DEFAULT false,
+      ADD COLUMN IF NOT EXISTS "claim_details_saved_at" TIMESTAMPTZ DEFAULT NULL,
+      ADD COLUMN IF NOT EXISTS "billing_address" TEXT DEFAULT NULL,
+      ADD COLUMN IF NOT EXISTS "billing_city" TEXT DEFAULT NULL,
+      ADD COLUMN IF NOT EXISTS "billing_state" TEXT DEFAULT NULL,
+      ADD COLUMN IF NOT EXISTS "billing_postal_code" TEXT DEFAULT NULL
   `;
   await sql`
     CREATE INDEX IF NOT EXISTS "idx_merchant_trial_ends_at"
@@ -98,17 +111,29 @@ function requestJson(baseUrl, method, urlPath, { headers = {}, body } = {}) {
     WHERE table_schema = 'public'
       AND (
         (table_name = 'AdminAccessCode' AND column_name IN ('member_limit', 'trial_days'))
-        OR (table_name = 'Merchant' AND column_name IN ('billing_starts_at_member_count', 'trial_days', 'trial_ends_at', 'trial_warning_sent_at', 'trial_paused_reason'))
+        OR (table_name = 'Merchant' AND column_name IN (
+          'billing_starts_at_member_count',
+          'trial_days',
+          'trial_ends_at',
+          'trial_warning_sent_at',
+          'trial_paused_reason',
+          'require_card_on_claim',
+          'claim_details_saved_at',
+          'billing_address',
+          'billing_city',
+          'billing_state',
+          'billing_postal_code'
+        ))
       )
     ORDER BY table_name, column_name
   `;
   console.table(cols);
-  assert.strictEqual(cols.length, 7, 'Expected all 7 flexible trial columns in information_schema.columns');
+  assert.strictEqual(cols.length, 13, 'Expected all 13 flexible trial + MPB Task 5 columns in information_schema.columns');
 
   const acMemCol = cols.find(c => c.table_name === 'AdminAccessCode' && c.column_name === 'member_limit');
   assert.strictEqual(acMemCol.is_nullable, 'YES', 'AdminAccessCode.member_limit must be nullable for Days-Only codes');
 
-  await sql`SELECT id, business_name, trial_days, trial_ends_at, trial_warning_sent_at, trial_paused_reason FROM "Merchant" LIMIT 1`;
+  await sql`SELECT id, business_name, trial_days, trial_ends_at, trial_warning_sent_at, trial_paused_reason, require_card_on_claim, claim_details_saved_at, billing_address, billing_city, billing_state, billing_postal_code FROM "Merchant" LIMIT 1`;
   await sql`SELECT id, code, member_limit, trial_days FROM "AdminAccessCode" LIMIT 1`;
   console.log('  ✓ Pre-flight schema & probe SELECTs passed on Neon Dev DB!\n');
 
@@ -134,6 +159,7 @@ function requestJson(baseUrl, method, urlPath, { headers = {}, body } = {}) {
   const createdCodeIds = [];
   const createdMerchantIds = [];
   const createdUserIds = [];
+  const createdStripeCustomerIds = [];
   const tag = Date.now().toString(36).toUpperCase();
 
   try {
@@ -163,7 +189,7 @@ function requestJson(baseUrl, method, urlPath, { headers = {}, body } = {}) {
     codeRows.forEach(r => createdCodeIds.push(r.id));
     console.log('  ✓ 3A: All 3 Promo Code modes (Members-only, Days-only, Dual) created & validated on Dev DB');
 
-    // 3B. Days-Only Pre-Setup + Dual Pre-Setup + Claim Clock Start
+    // 3B. Waived-Card Dual Pre-Setup (require_card_on_claim: false) + 1-Step Claim Clock Start
     const psDualRes = await requestJson(baseUrl, 'POST', '/api/v1/admin/merchants/presetup', {
       headers: adminHeaders,
       body: {
@@ -176,6 +202,7 @@ function requestJson(baseUrl, method, urlPath, { headers = {}, body } = {}) {
         welcome_offer_text: '20% Off First Coffee',
         member_limit: 2,
         trial_days: 30,
+        require_card_on_claim: false,
         is_hidden: true
       }
     });
@@ -222,7 +249,7 @@ function requestJson(baseUrl, method, urlPath, { headers = {}, body } = {}) {
     assert(afterClaim.trial_ends_at !== null, 'Claiming Pre-Setup MUST start trial_ends_at clock');
     console.log('  ✓ 3B: Pre-Setup stealth safety + Claim clock start verified on Dev DB');
 
-    // 3C. Days-Only Pre-Setup -> verify GET /billing preserves member_limit = null & is_presetup = true
+    // 3C. Blank Member Limit Pre-Setup -> verify MPB Task 5 defaults blank member_limit to Starter 500 ceiling & require_card_on_claim = true
     const psDaysOnlyRes = await requestJson(baseUrl, 'POST', '/api/v1/admin/merchants/presetup', {
       headers: adminHeaders,
       body: {
@@ -247,10 +274,11 @@ function requestJson(baseUrl, method, urlPath, { headers = {}, body } = {}) {
       headers: { Authorization: `Bearer ${doJwt}` }
     });
     assert.strictEqual(billingRes.status, 200);
-    assert.strictEqual(billingRes.json.data.member_limit, null, 'Days-Only Pre-Setup member_limit must stay null (not 100)');
+    assert.strictEqual(billingRes.json.data.member_limit, 500, 'Blank member_limit with trial_days must default to Starter 500 cap');
+    assert.strictEqual(billingRes.json.data.require_card_on_claim, true, 'Default require_card_on_claim must be true when trial_days is set');
     assert.strictEqual(billingRes.json.data.is_presetup, true, 'GET /billing must return is_presetup = true');
     assert.strictEqual(billingRes.json.data.trial_days, 60);
-    console.log('  ✓ 3C: Days-Only Pre-Setup billing payload verified (member_limit = null, is_presetup = true)');
+    console.log('  ✓ 3C: Blank Member Limit Pre-Setup defaults to 500 Starter cap + require_card_on_claim = true verified');
 
     // 3D. Real-Time Member Cap Trigger + Existing-Member QR Grace vs New-Shopper 403 Block
     const [qrRow] = await sql`SELECT public_code FROM "QrCode" WHERE merchant_id = ${dualId} LIMIT 1`;
@@ -355,9 +383,304 @@ function requestJson(baseUrl, method, urlPath, { headers = {}, body } = {}) {
     assert.strictEqual(still500.trial_days, null);
     console.log('  ✓ 3H: Pre-Setup [No Limit]+[No Limit] Free Forever & Paid Account Not-Applicable Lock verified\n');
 
+    // 3I. MPB Task 5 Full 2-Step Card-on-Claim + Live Stripe Test Mode + Monthly<->Annual Switch + ARL Emails + 1-Click Cancel
+    assert(stripeTestClient, 'Expected STRIPE_SECRET_KEY (sk_test_...) in backend/.env for live Stripe Test Mode verification');
+
+    // Step 1 on daysOnlyId (require_card_on_claim = true, trial_days = 60, member_limit = 500)
+    const step1Res = await requestJson(baseUrl, 'POST', '/api/v1/merchants/claim', {
+      headers: { Authorization: `Bearer ${doJwt}` },
+      body: {
+        contact_name: 'Chloe Salon Owner',
+        phone: '949-555-7788',
+        email: `e2e.cardclaim.${tag.toLowerCase()}@example.com`,
+        password: 'CardClaimPassword123!'
+      }
+    });
+    assert.strictEqual(step1Res.status, 200, `Step 1 Claim failed: ${step1Res.raw}`);
+    assert.strictEqual(step1Res.json.next_step, 'payment');
+    assert.strictEqual(step1Res.json.is_claimed, false);
+    assert.strictEqual(step1Res.json.is_hidden, true);
+    const step2Token = step1Res.json.token;
+
+    // Verify DB state after Step 1 ("Awaiting Card")
+    const [awaitingRow] = await sql`
+      SELECT is_claimed, is_hidden, trial_ends_at, claim_details_saved_at, temp_password_plain
+      FROM "Merchant" WHERE id = ${daysOnlyId}
+    `;
+    assert.strictEqual(awaitingRow.is_claimed, false);
+    assert.strictEqual(awaitingRow.is_hidden, true);
+    assert.strictEqual(awaitingRow.trial_ends_at, null, 'Trial countdown must NOT start until Step 2 payment completes');
+    assert(awaitingRow.claim_details_saved_at !== null, 'claim_details_saved_at must be stamped after Step 1');
+    assert.strictEqual(awaitingRow.temp_password_plain, null, 'Temp password must be cleared after Step 1');
+
+    // Verify Admin Pre-Setup list surfaces awaiting_card = true & Amber priority = 1
+    const adminPresetupList = await requestJson(baseUrl, 'GET', '/api/v1/admin/merchants/presetup', { headers: adminHeaders });
+    assert.strictEqual(adminPresetupList.status, 200);
+    const awaitingEntry = (adminPresetupList.json.data || []).find(m => m.id === daysOnlyId);
+    assert(awaitingEntry && awaitingEntry.awaiting_card === true, 'Admin Pre-Setup list must flag awaiting_card = true');
+    assert.strictEqual(awaitingEntry.trial_alert?.priority, 1, 'Awaiting Card must carry Amber priority = 1');
+
+    // Step 2A: Create real Stripe Test Mode SetupIntent with private home billing address
+    const siRes = await requestJson(baseUrl, 'POST', '/api/v1/stripe/create-setup-intent', {
+      headers: { Authorization: `Bearer ${step2Token}` },
+      body: {
+        merchant_id: daysOnlyId,
+        billing_address: {
+          line1: '99 Private Home Ln',
+          city: 'Ladera Ranch',
+          state: 'CA',
+          postal_code: '92694',
+          country: 'US'
+        }
+      }
+    });
+    assert.strictEqual(siRes.status, 200, `create-setup-intent failed: ${siRes.raw}`);
+    const testCustomerId = siRes.json.data.customer_id;
+    assert(testCustomerId && testCustomerId.startsWith('cus_'), 'Must create real Stripe Test Customer');
+    createdStripeCustomerIds.push(testCustomerId);
+
+    // Attach Stripe Test Visa token (pm_card_visa) in Stripe Test Mode
+    const attachedPm = await stripeTestClient.paymentMethods.attach('pm_card_visa', { customer: testCustomerId });
+    assert(attachedPm.id && attachedPm.id.startsWith('pm_'));
+
+    // Step 2B: Complete Claim Payment (Starter Monthly) & verify Post-Claim ARL Confirmation Email
+    capturedE2eEmails.length = 0;
+    const step2Res = await requestJson(baseUrl, 'POST', '/api/v1/merchants/claim-complete-payment', {
+      headers: { Authorization: `Bearer ${step2Token}` },
+      body: {
+        payment_method_id: attachedPm.id,
+        billing_cycle: 'monthly',
+        arl_consent: true,
+        billing_address: '99 Private Home Ln',
+        billing_city: 'Ladera Ranch',
+        billing_state: 'CA',
+        billing_postal_code: '92694'
+      }
+    });
+    assert.strictEqual(step2Res.status, 200, `claim-complete-payment failed: ${step2Res.raw}`);
+    assert.strictEqual(step2Res.json.subscription_tier, 'online_starter');
+    assert.strictEqual(step2Res.json.billing_cycle, 'monthly');
+    assert.strictEqual(step2Res.json.member_limit, 500);
+    assert.strictEqual(step2Res.json.is_claimed, true);
+    assert.strictEqual(step2Res.json.is_hidden, false);
+
+    // Verify private billing address is on "Merchant" & Stripe Customer, NEVER on public "MerchantLocation" or public discovery feed!
+    const [claimedCardRow] = await sql`
+      SELECT is_claimed, is_hidden, subscription_tier, billing_cycle, billing_status, trial_ends_at,
+             billing_address, billing_city, billing_state, billing_postal_code
+      FROM "Merchant" WHERE id = ${daysOnlyId}
+    `;
+    assert.strictEqual(claimedCardRow.is_claimed, true);
+    assert.strictEqual(claimedCardRow.is_hidden, false);
+    assert.strictEqual(claimedCardRow.subscription_tier, 'online_starter');
+    assert.strictEqual(claimedCardRow.billing_status, 'trial');
+    assert.strictEqual(claimedCardRow.billing_address, '99 Private Home Ln');
+    assert.strictEqual(claimedCardRow.billing_postal_code, '92694');
+    assert(claimedCardRow.trial_ends_at !== null);
+
+    const [publicLocRow] = await sql`SELECT address, city, postal_code FROM "MerchantLocation" WHERE merchant_id = ${daysOnlyId} LIMIT 1`;
+    assert.strictEqual(publicLocRow.address, '200 Crown Valley Pkwy', 'Public MerchantLocation address must remain untouched');
+    assert.strictEqual(publicLocRow.postal_code, '92691', 'Public MerchantLocation postal_code must remain untouched');
+
+    const stripeCusVerify = await stripeTestClient.customers.retrieve(testCustomerId);
+    assert.strictEqual(stripeCusVerify.address.line1, '99 Private Home Ln');
+    assert.strictEqual(stripeCusVerify.address.postal_code, '92694');
+
+    const pubFeed = await requestJson(baseUrl, 'GET', '/api/v1/public/local-merchants');
+    assert.strictEqual(pubFeed.status, 200);
+    assert(!pubFeed.raw.includes('99 Private Home Ln'), 'Public local-merchants feed must NEVER leak private billing address');
+
+    assert.strictEqual(capturedE2eEmails.length, 1, 'Post-Claim California ARL Confirmation Email must be sent immediately');
+    assert(capturedE2eEmails[0].html.includes('$149.00/month') && capturedE2eEmails[0].html.includes('?tab=billing'));
+
+    // Step 2C: Switch Post-Trial Billing Cycle from Monthly -> Annual during free trial
+    const originalEndsMs = new Date(claimedCardRow.trial_ends_at).getTime();
+    const switchCycleRes = await requestJson(baseUrl, 'PATCH', `/api/v1/merchants/${daysOnlyId}/billing/cycle`, {
+      headers: { Authorization: `Bearer ${step2Token}` },
+      body: { billing_cycle: 'annual' }
+    });
+    assert.strictEqual(switchCycleRes.status, 200, `PATCH /billing/cycle failed: ${switchCycleRes.raw}`);
+    assert.strictEqual(switchCycleRes.json.billing_cycle, 'annual');
+    assert.strictEqual(switchCycleRes.json.rate_label, '$1,519.80/year');
+
+    const billingAfterSwitch = await requestJson(baseUrl, 'GET', `/api/v1/merchants/${daysOnlyId}/billing`, {
+      headers: { Authorization: `Bearer ${step2Token}` }
+    });
+    assert.strictEqual(billingAfterSwitch.status, 200);
+    assert.strictEqual(billingAfterSwitch.json.data.billing_cycle, 'annual');
+    assert.strictEqual(billingAfterSwitch.json.data.has_payment_method, true);
+    assert.strictEqual(billingAfterSwitch.json.data.has_subscription, false);
+    assert.strictEqual(new Date(billingAfterSwitch.json.data.trial_ends_at).getTime(), originalEndsMs, 'Trial end date must stay unchanged after cycle switch');
+
+    // Step 2D: 1-Click Cancel Free Trial ($0.00 charged)
+    const cancelTrialRes = await requestJson(baseUrl, 'POST', `/api/v1/merchants/${daysOnlyId}/billing/cancel-promo`, {
+      headers: { Authorization: `Bearer ${step2Token}` }
+    });
+    assert.strictEqual(cancelTrialRes.status, 200, `cancel-promo failed: ${cancelTrialRes.raw}`);
+    const [afterCancelRow] = await sql`SELECT billing_status, account_blocked, is_hidden, trial_ends_at FROM "Merchant" WHERE id = ${daysOnlyId}`;
+    assert.strictEqual(afterCancelRow.billing_status, 'cancelled');
+    assert.strictEqual(afterCancelRow.account_blocked, true);
+    assert.strictEqual(afterCancelRow.is_hidden, true);
+    assert.strictEqual(afterCancelRow.trial_ends_at, null);
+    console.log('  ✓ 3I: Full 2-Step Claim + Live Stripe Test Mode + Private Billing Address + ARL Email + Monthly<->Annual Switch + 1-Click Cancel verified!');
+
+    // 3J. 0-Day Immediate Paid Starter Activation on Claim (trial_days = 0) + Admin 0 <-> 60 Toggle
+    const badZeroNoCard = await requestJson(baseUrl, 'POST', '/api/v1/admin/merchants/presetup', {
+      headers: adminHeaders,
+      body: {
+        business_name: `E2E Invalid Zero ${tag}`,
+        business_category: 'Health, Wellness & Fitness',
+        welcome_offer_text: 'Free Assessment',
+        require_card_on_claim: false,
+        trial_days: 0
+      }
+    });
+    assert.strictEqual(badZeroNoCard.status, 400, '0-day immediate billing must reject when require_card_on_claim is false');
+
+    const psZeroRes = await requestJson(baseUrl, 'POST', '/api/v1/admin/merchants/presetup', {
+      headers: adminHeaders,
+      body: {
+        business_name: `E2E Immediate Pay Spa ${tag}`,
+        business_category: 'MedSpas & Aesthetics',
+        address: '800 Newport Center Dr',
+        city: 'Newport Beach',
+        state: 'CA',
+        zip: '92660',
+        welcome_offer_text: '$25 Off First Treatment',
+        require_card_on_claim: true,
+        member_limit: null,
+        trial_days: 0,
+        is_hidden: true
+      }
+    });
+    assert(psZeroRes.status === 200 || psZeroRes.status === 201, `Create 0d Pre-Setup failed: ${psZeroRes.raw}`);
+    const zeroId = psZeroRes.json.data.id || psZeroRes.json.data.merchant?.id;
+    createdMerchantIds.push(zeroId);
+
+    const [zeroBefore] = await sql`SELECT trial_days, member_limit, require_card_on_claim FROM "Merchant" WHERE id = ${zeroId}`;
+    assert.strictEqual(zeroBefore.trial_days, 0, '0-day immediate billing must persist trial_days = 0');
+    assert.strictEqual(zeroBefore.member_limit, 500, 'Blank member_limit with trial_days = 0 must default to 500');
+    assert.strictEqual(zeroBefore.require_card_on_claim, true);
+
+    // Verify Admin can toggle 0 -> 60 (objection fallback!) and 60 -> 0 before Claim
+    const flipTo60 = await requestJson(baseUrl, 'PATCH', `/api/v1/admin/merchants/${zeroId}/trial-terms`, {
+      headers: adminHeaders,
+      body: { trial_days: 60 }
+    });
+    assert.strictEqual(flipTo60.status, 200);
+    assert.strictEqual(flipTo60.json.data.trial_days, 60);
+
+    const flipBackTo0 = await requestJson(baseUrl, 'PATCH', `/api/v1/admin/merchants/${zeroId}/trial-terms`, {
+      headers: adminHeaders,
+      body: { trial_days: 0 }
+    });
+    assert.strictEqual(flipBackTo0.status, 200);
+    assert.strictEqual(flipBackTo0.json.data.trial_days, 0);
+
+    // Step 1 on 0-day Pre-Setup -> verify trial_days = 0 is preserved in response
+    const [zeroOwner] = await sql`SELECT id FROM "MerchantUser" WHERE merchant_id = ${zeroId} LIMIT 1`;
+    const zeroTempJwt = jwt.sign({ userId: zeroOwner.id, merchantId: zeroId, role: 'owner' }, process.env.JWT_SECRET, { expiresIn: '1h' });
+    const zeroStep1 = await requestJson(baseUrl, 'POST', '/api/v1/merchants/claim', {
+      headers: { Authorization: `Bearer ${zeroTempJwt}` },
+      body: {
+        contact_name: 'Dr. Rivera',
+        phone: '949-555-3344',
+        email: `e2e.zeroday.${tag.toLowerCase()}@example.com`,
+        password: 'ZeroDayPassword123!'
+      }
+    });
+    assert.strictEqual(zeroStep1.status, 200);
+    assert.strictEqual(zeroStep1.json.next_step, 'payment');
+    assert.strictEqual(zeroStep1.json.trial_days, 0, 'Step 1 must return trial_days = 0 (not 60)');
+    const zeroStep2Jwt = zeroStep1.json.token;
+
+    // Step 2: Create Stripe Test Customer + attach pm_card_visa + charge Starter subscription immediately!
+    const zeroSi = await requestJson(baseUrl, 'POST', '/api/v1/stripe/create-setup-intent', {
+      headers: { Authorization: `Bearer ${zeroStep2Jwt}` },
+      body: {
+        merchant_id: zeroId,
+        billing_address: {
+          line1: '12 Private Cliff Rd',
+          city: 'Corona del Mar',
+          state: 'CA',
+          postal_code: '92625',
+          country: 'US'
+        }
+      }
+    });
+    assert.strictEqual(zeroSi.status, 200);
+    const zeroCusId = zeroSi.json.data.customer_id;
+    createdStripeCustomerIds.push(zeroCusId);
+    const zeroPm = await stripeTestClient.paymentMethods.attach('pm_card_visa', { customer: zeroCusId });
+
+    // Ensure a valid Stripe Test Mode Price ID exists for Starter Monthly (create ephemeral test price if .env holds a live price ID)
+    let origStarterPriceEnv = process.env.STRIPE_ONLINE_STARTER_PRICE_ID;
+    let tempProductId = null;
+    try {
+      if (origStarterPriceEnv) {
+        await stripeTestClient.prices.retrieve(origStarterPriceEnv);
+      } else {
+        throw new Error('missing');
+      }
+    } catch (_) {
+      const tmpProd = await stripeTestClient.products.create({ name: `E2E Starter Test ${tag}` });
+      tempProductId = tmpProd.id;
+      const tmpPrice = await stripeTestClient.prices.create({
+        product: tmpProd.id,
+        unit_amount: 14900,
+        currency: 'usd',
+        recurring: { interval: 'month' }
+      });
+      process.env.STRIPE_ONLINE_STARTER_PRICE_ID = tmpPrice.id;
+    }
+
+    capturedE2eEmails.length = 0;
+    const zeroStep2 = await requestJson(baseUrl, 'POST', '/api/v1/merchants/claim-complete-payment', {
+      headers: { Authorization: `Bearer ${zeroStep2Jwt}` },
+      body: {
+        payment_method_id: zeroPm.id,
+        billing_cycle: 'monthly',
+        arl_consent: true,
+        billing_address: '12 Private Cliff Rd',
+        billing_city: 'Corona del Mar',
+        billing_state: 'CA',
+        billing_postal_code: '92625'
+      }
+    });
+    process.env.STRIPE_ONLINE_STARTER_PRICE_ID = origStarterPriceEnv;
+
+    assert.strictEqual(zeroStep2.status, 200, `0-day immediate paid claim failed: ${zeroStep2.raw}`);
+    assert.strictEqual(zeroStep2.json.immediate_paid, true);
+    assert.strictEqual(zeroStep2.json.billing_status, 'active');
+    assert(zeroStep2.json.stripe_subscription_id && zeroStep2.json.stripe_subscription_id.startsWith('sub_'), 'Must create real active Stripe Test Subscription immediately');
+    assert.strictEqual(zeroStep2.json.trial_days, null);
+    assert.strictEqual(zeroStep2.json.trial_ends_at, null);
+
+    const [zeroAfter] = await sql`
+      SELECT is_claimed, is_hidden, subscription_tier, billing_status, stripe_subscription_id, trial_days, trial_ends_at, next_billing_date
+      FROM "Merchant" WHERE id = ${zeroId}
+    `;
+    assert.strictEqual(zeroAfter.is_claimed, true);
+    assert.strictEqual(zeroAfter.is_hidden, false);
+    assert.strictEqual(zeroAfter.subscription_tier, 'online_starter');
+    assert.strictEqual(zeroAfter.billing_status, 'active');
+    assert.strictEqual(zeroAfter.trial_days, null);
+    assert.strictEqual(zeroAfter.trial_ends_at, null);
+    assert(zeroAfter.next_billing_date !== null);
+
+    assert.strictEqual(capturedE2eEmails.length, 1, 'Immediate Paid Subscription ARL Confirmation Email must be sent');
+    assert(capturedE2eEmails[0].html.includes('$149.00 + applicable tax'));
+    console.log('  ✓ 3J: 0-Day Immediate Paid Activation on Claim + Admin 0<->60 Switch + Live Stripe Subscription verified!\n');
+
     console.log('✅ ALL NEON DEV DB MIGRATION & LIVE END-TO-END CHECKS PASSED!\n');
   } finally {
     server.close();
+    // Clean up temporary Stripe Test Customers
+    if (stripeTestClient) {
+      for (const cusId of createdStripeCustomerIds) {
+        await stripeTestClient.customers.del(cusId).catch(() => {});
+      }
+    }
     // Clean up all temporary E2E test records from Dev DB
     for (const mid of createdMerchantIds) {
       await sql`DELETE FROM "Redemption" WHERE campaign_id IN (SELECT id FROM "Campaign" WHERE merchant_id = ${mid})`.catch(() => {});

@@ -53,6 +53,10 @@ const server = http.createServer((req, res) => {
     return sitemapHandler(req, res);
   }
 
+  if (reqPath === '/how-it-works' || reqPath === '/how-it-works.html') {
+    res.writeHead(308, { Location: '/merchants#how-it-works' });
+    return res.end();
+  }
   if (reqPath === '/localperks' || reqPath === '/localperks.html') {
     reqPath = '/localperks-view.html';
   } else if (reqPath === '/codes' || reqPath === '/codes.html') {

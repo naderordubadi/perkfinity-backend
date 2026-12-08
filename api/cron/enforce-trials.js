@@ -18,6 +18,7 @@ const {
   isPresetupMerchant,
   getTierMemberCap,
   getMerchantAndRepRecipients,
+  buildFiveDayTrialWarningEmail,
   sendTrialAlertEmail
 } = require('../_trial-helpers');
 
@@ -74,13 +75,14 @@ async function runTrialEnforcement(sql, opts = {}) {
   // ── STAGE 1: 5-Day Amber Warning (unpaid trials within 5 days of ending) ──
   const soonMerchants = await sql`
     SELECT id, business_name, trial_days, trial_ends_at, billing_starts_at_member_count,
-           member_limit, subscription_tier, is_presetup
+           member_limit, subscription_tier, billing_cycle, is_presetup,
+           stripe_customer_id, stripe_payment_method_id
     FROM "Merchant"
     WHERE trial_ends_at IS NOT NULL
       AND trial_ends_at > NOW()
       AND trial_ends_at <= NOW() + INTERVAL '5 days'
       AND trial_warning_sent_at IS NULL
-      AND trial_paused_reason IS NULL
+      AND (trial_paused_reason IS NULL OR (trial_paused_reason = 'member_cap' AND stripe_customer_id IS NOT NULL AND stripe_payment_method_id IS NOT NULL))
       AND account_blocked = false
       AND stripe_subscription_id IS NULL
       AND COALESCE(billing_status, '') NOT IN ('cancelled', 'deleted', 'payment_failed')
@@ -93,30 +95,24 @@ async function runTrialEnforcement(sql, opts = {}) {
   for (const m of soonMerchants) {
     await sql`UPDATE "Merchant" SET trial_warning_sent_at = NOW(), updated_at = NOW() WHERE id = ${m.id}`;
     const recipients = await getMerchantAndRepRecipients(sql, m.id);
-    const endDateLabel = new Date(m.trial_ends_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-    const subject = `⏳ Heads Up: Your Perkfinity free trial for ${m.business_name} ends on ${endDateLabel}`;
-    const html = `
-      <div style="font-family:'Helvetica Neue',Arial,sans-serif;max-width:520px;margin:0 auto;border:1px solid #eee;border-radius:14px;overflow:hidden;">
-        <div style="background:linear-gradient(135deg,#5b3fa5,#7c5cbf);padding:24px;text-align:center;color:#fff;font-size:22px;font-weight:800;">Perkfinity</div>
-        <div style="padding:24px;color:#1f2937;">
-          <h2 style="margin:0 0 12px;color:#b45309;font-size:18px;">⏳ Your Free Trial Ends Soon</h2>
-          <p style="font-size:14px;line-height:1.6;">Hi <strong>${m.business_name}</strong>,</p>
-          <p style="font-size:14px;line-height:1.6;">Your Perkfinity free trial window is scheduled to end on <strong>${endDateLabel}</strong>.</p>
-          <p style="font-size:14px;line-height:1.6;">${isPresetupMerchant(m)
-            ? 'Upgrade inside your dashboard before the trial ends so your public SEO page, map pin, and new QR member sign-ups stay uninterrupted.'
-            : 'If you have a card on file, your selected subscription plan will begin automatically on expiration unless you upgrade or adjust billing beforehand.'}</p>
-          <div style="text-align:center;margin:22px 0;">
-            <a href="https://www.perkfinity.net/dashboard.html" style="display:inline-block;background:#5b3fa5;color:#fff;font-weight:700;text-decoration:none;padding:12px 24px;border-radius:10px;">Open Merchant Dashboard →</a>
-          </div>
-        </div>
-      </div>`;
+    const hasSavedCard = Boolean(m.stripe_customer_id && m.stripe_payment_method_id);
+    const { subject, html, meta, endDateLabel } = buildFiveDayTrialWarningEmail({
+      businessName: m.business_name,
+      tier: m.subscription_tier,
+      billingCycle: m.billing_cycle,
+      trialEndsAt: m.trial_ends_at,
+      hasSavedCard
+    });
     if (recipients.merchantEmail) await sendTrialAlertEmail({ SibApiV3Sdk, to: recipients.merchantEmail, subject, html });
     if (recipients.repEmail) {
+      const repDetail = hasSavedCard
+        ? `Card on file — scheduled to auto-convert to <strong>Perkfinity ${meta.planName} (${meta.rateLabel})</strong> on <strong>${endDateLabel}</strong> unless canceled.`
+        : `No card on file — public store &amp; new QR joins will pause on <strong>${endDateLabel}</strong> unless they add a plan.`;
       await sendTrialAlertEmail({
         SibApiV3Sdk,
         to: recipients.repEmail,
         subject: `[Rep Follow-Up] ${m.business_name} trial ends ${endDateLabel}`,
-        html: `<p>Hi ${recipients.repName || 'Partner'},</p><p><strong>${m.business_name}</strong> has reached the 5-day trial warning window (ends <strong>${endDateLabel}</strong>). Check your <a href="https://www.perkfinity.net/reps/">Rep Dashboard</a> to follow up and help close their upgrade.</p>`
+        html: `<p>Hi ${recipients.repName || 'Partner'},</p><p><strong>${m.business_name}</strong> has reached the 5-day trial warning window (ends <strong>${endDateLabel}</strong>). ${repDetail}</p><p>Check your <a href="https://www.perkfinity.net/reps/">Rep Dashboard</a> to follow up.</p>`
       });
     }
     warningsSent++;
@@ -126,12 +122,12 @@ async function runTrialEnforcement(sql, opts = {}) {
   const expiredMerchants = await sql`
     SELECT m.id, m.business_name, m.business_presence, m.subscription_tier, m.billing_cycle,
            m.stripe_customer_id, m.stripe_payment_method_id, m.trial_days, m.trial_ends_at,
-           m.is_presetup, ml.city
+           m.trial_paused_reason, m.is_presetup, ml.city
     FROM "Merchant" m
     LEFT JOIN "MerchantLocation" ml ON ml.merchant_id = m.id AND ml.is_active = true
     WHERE m.trial_ends_at IS NOT NULL
       AND m.trial_ends_at <= NOW()
-      AND m.trial_paused_reason IS NULL
+      AND (m.trial_paused_reason IS NULL OR (m.trial_paused_reason = 'member_cap' AND m.stripe_customer_id IS NOT NULL AND m.stripe_payment_method_id IS NOT NULL))
       AND m.account_blocked = false
       AND m.stripe_subscription_id IS NULL
       AND COALESCE(m.billing_status, '') NOT IN ('cancelled', 'deleted', 'payment_failed')
@@ -146,26 +142,46 @@ async function runTrialEnforcement(sql, opts = {}) {
 
   for (const m of expiredMerchants) {
     const recipients = await getMerchantAndRepRecipients(sql, m.id);
-    const hasCardOnFile = Boolean(!isPresetupMerchant(m) && m.stripe_customer_id && m.stripe_payment_method_id && stripeClient);
-    const priceId = resolveStripePriceId(m.subscription_tier, m.billing_cycle || 'monthly');
+    const hasCardOnFile = Boolean(m.stripe_customer_id && m.stripe_payment_method_id && stripeClient);
+    const effectiveTier = (!m.subscription_tier || m.subscription_tier === 'presetup_50' || String(m.subscription_tier).startsWith('presetup'))
+      ? 'online_starter'
+      : m.subscription_tier;
+    const priceId = resolveStripePriceId(effectiveTier, m.billing_cycle || 'monthly');
 
     if (hasCardOnFile && priceId) {
       try {
-        const sub = await stripeClient.subscriptions.create({
-          customer: m.stripe_customer_id,
-          items: [{ price: priceId }],
-          default_payment_method: m.stripe_payment_method_id,
-          metadata: { merchant_id: m.id, trigger: 'trial_days_expired' }
-        });
-        const nextCap = getTierMemberCap(m.subscription_tier);
-        const periodEnd = sub.current_period_end ? new Date(sub.current_period_end * 1000) : null;
+        const endDateKey = m.trial_ends_at ? new Date(m.trial_ends_at).toISOString().slice(0, 10) : 'now';
+        const sub = await stripeClient.subscriptions.create(
+          {
+            customer: m.stripe_customer_id,
+            items: [{ price: priceId }],
+            default_payment_method: m.stripe_payment_method_id,
+            payment_behavior: 'error_if_incomplete',
+            metadata: { merchant_id: m.id, trigger: 'trial_days_expired', billing_cycle: m.billing_cycle || 'monthly' }
+          },
+          { idempotencyKey: `trial-exp-${m.id}-${endDateKey}` }
+        );
+        if (sub.status && !['active', 'trialing'].includes(sub.status)) {
+          throw new Error(`Subscription payment incomplete (status: ${sub.status})`);
+        }
+        const nextCap = getTierMemberCap(effectiveTier);
+        const rawPeriodSec = Number(sub.current_period_end || sub.items?.data?.[0]?.current_period_end || 0);
+        const fallbackEnd = new Date();
+        if ((m.billing_cycle || '').toLowerCase() === 'annual') fallbackEnd.setFullYear(fallbackEnd.getFullYear() + 1);
+        else fallbackEnd.setMonth(fallbackEnd.getMonth() + 1);
+        const periodEnd = (Number.isFinite(rawPeriodSec) && rawPeriodSec > 0)
+          ? new Date(rawPeriodSec * 1000)
+          : fallbackEnd;
         await sql`
           UPDATE "Merchant"
           SET billing_starts_at_member_count = NULL,
+              subscription_tier = ${effectiveTier},
               trial_days = NULL,
               trial_ends_at = NULL,
               trial_warning_sent_at = NULL,
               trial_paused_reason = NULL,
+              is_hidden = false,
+              account_blocked = false,
               member_limit = ${nextCap},
               member_cap_notified = false,
               stripe_subscription_id = ${sub.id},
@@ -173,7 +189,17 @@ async function runTrialEnforcement(sql, opts = {}) {
               subscription_started_at = COALESCE(subscription_started_at, NOW()),
               next_billing_date = ${periodEnd},
               updated_at = NOW()
-          WHERE id = ${m.id}
+          WHERE id = ${m.id} AND stripe_subscription_id IS NULL
+        `;
+        await sql`
+          UPDATE "Campaign"
+          SET status = 'active', updated_at = NOW()
+          WHERE merchant_id = ${m.id} AND campaign_type = 'initial' AND status = 'expired'
+        `;
+        await sql`
+          UPDATE "ContractorMerchantAttribution"
+          SET commission_start_date = NOW(), updated_at = NOW()
+          WHERE merchant_id = ${m.id} AND commission_start_date IS NULL
         `;
         if (recipients.merchantEmail) {
           await sendTrialAlertEmail({

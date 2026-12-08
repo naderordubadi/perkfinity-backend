@@ -111,10 +111,16 @@ model Merchant {
   // merchant_logos    MerchantLogo?
   // members           MerchantMember[]
 
-  is_presetup         Boolean   @default(false)
-  is_claimed          Boolean   @default(true)
-  temp_password_plain String?
-  presetup_claimed_at DateTime?
+  is_presetup            Boolean   @default(false)
+  is_claimed             Boolean   @default(true)
+  temp_password_plain    String?
+  presetup_claimed_at    DateTime?
+  require_card_on_claim  Boolean   @default(false)
+  claim_details_saved_at DateTime?
+  billing_address        String?
+  billing_city           String?
+  billing_state          String?
+  billing_postal_code    String?
 
   is_app_sponsored      Boolean   @default(false)
   app_sponsored_until   DateTime?
