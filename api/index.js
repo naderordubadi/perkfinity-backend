@@ -18,7 +18,7 @@ const {
   stripeAutoTaxCheckoutOptions,
   ensureStripeCustomerTaxAddress,
   extractInvoiceTaxSplit
-} = require('./lib/stripe-tax');
+} = require('./lib/_stripe-tax');
 const {
   toPositiveIntOrNull,
   toNonNegativeIntOrNull,

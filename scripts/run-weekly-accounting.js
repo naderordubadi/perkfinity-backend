@@ -10,7 +10,7 @@ const fs = require('fs');
 const path = require('path');
 const dotenv = require('dotenv');
 const Stripe = require('stripe');
-const { extractInvoiceTaxSplit } = require('../api/lib/stripe-tax');
+const { extractInvoiceTaxSplit } = require('../api/lib/_stripe-tax');
 
 // 1. Force load PRODUCTION environment
 const prodEnvPath = path.resolve(__dirname, '../.env.production');

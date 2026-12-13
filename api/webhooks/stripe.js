@@ -16,7 +16,7 @@
 
 const Stripe = require('stripe');
 const { neon } = require('@neondatabase/serverless');
-const { extractInvoiceTaxSplit } = require('../lib/stripe-tax');
+const { extractInvoiceTaxSplit } = require('../lib/_stripe-tax');
 
 function resolveStripeSubscriptionPeriodEnd(sub, billingCycle = 'monthly') {
   const rawSec = Number(sub?.current_period_end || sub?.items?.data?.[0]?.current_period_end || 0);

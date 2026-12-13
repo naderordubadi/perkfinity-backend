@@ -21,7 +21,7 @@ const {
   buildFiveDayTrialWarningEmail,
   sendTrialAlertEmail
 } = require('../_trial-helpers');
-const { ensureStripeCustomerTaxAddress } = require('../lib/stripe-tax');
+const { ensureStripeCustomerTaxAddress } = require('../lib/_stripe-tax');
 
 function resolveStripePriceId(tier, billingCycle) {
   const isAnnual = billingCycle === 'annual';
