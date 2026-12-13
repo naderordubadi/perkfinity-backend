@@ -5460,6 +5460,79 @@ Working this way is harder and more expensive. The actives still have to earn th
         if (rRow) redemptionsCountRow = rRow;
       } catch (e) {}
 
+      let networkCrossTraffic = {
+        external_members: 0,
+        origin_store_count: 0,
+        external_redemptions: 0,
+        eligible_to_display: false,
+        min_threshold: 3,
+        top_sources: []
+      };
+      try {
+        const extRows = await sql`
+          WITH first_joins AS (
+            SELECT DISTINCT ON (mm.user_id)
+              mm.user_id,
+              mm.merchant_id AS origin_merchant_id,
+              m.business_name AS origin_business_name
+            FROM "MerchantMember" mm
+            JOIN "Merchant" m ON m.id = mm.merchant_id
+            WHERE COALESCE(m.business_name, '') <> '[Deleted]'
+              AND COALESCE(m.billing_status, '') <> 'deleted'
+              AND COALESCE(m.account_blocked, false) = false
+              AND COALESCE(m.is_hidden, false) = false
+            ORDER BY mm.user_id ASC, mm.created_at ASC NULLS LAST, mm.id ASC
+          ),
+          ext_members AS (
+            SELECT fj.user_id, fj.origin_merchant_id, fj.origin_business_name
+            FROM "MerchantMember" mm
+            JOIN first_joins fj ON fj.user_id = mm.user_id
+            WHERE mm.merchant_id = ${targetMerchantId}
+              AND fj.origin_merchant_id <> ${targetMerchantId}
+              AND mm.created_at >= ${start}
+              AND mm.created_at <= ${end}
+          )
+          SELECT origin_merchant_id, origin_business_name, COUNT(DISTINCT user_id)::int AS cnt
+          FROM ext_members
+          GROUP BY origin_merchant_id, origin_business_name
+          ORDER BY cnt DESC, origin_business_name ASC
+        `;
+        const [extRedRow] = await sql`
+          WITH first_joins AS (
+            SELECT DISTINCT ON (mm.user_id)
+              mm.user_id,
+              mm.merchant_id AS origin_merchant_id
+            FROM "MerchantMember" mm
+            JOIN "Merchant" m ON m.id = mm.merchant_id
+            WHERE COALESCE(m.business_name, '') <> '[Deleted]'
+              AND COALESCE(m.billing_status, '') <> 'deleted'
+              AND COALESCE(m.account_blocked, false) = false
+              AND COALESCE(m.is_hidden, false) = false
+            ORDER BY mm.user_id ASC, mm.created_at ASC NULLS LAST, mm.id ASC
+          )
+          SELECT COUNT(*)::int AS cnt
+          FROM "Redemption" r
+          JOIN "Campaign" c ON c.id = r.campaign_id
+          JOIN first_joins fj ON fj.user_id = r.user_id
+          WHERE c.merchant_id = ${targetMerchantId}
+            AND fj.origin_merchant_id <> ${targetMerchantId}
+            AND (r.status = 'redeemed' OR r.redeemed = true)
+            AND COALESCE(r.redeemed_at, r.claimed_at, r.issued_at) >= ${start}
+            AND COALESCE(r.redeemed_at, r.claimed_at, r.issued_at) <= ${end}
+        `;
+        const totalExt = extRows.reduce((s, r) => s + (Number(r.cnt) || 0), 0);
+        networkCrossTraffic = {
+          external_members: totalExt,
+          origin_store_count: extRows.length,
+          external_redemptions: Number(extRedRow?.cnt) || 0,
+          eligible_to_display: totalExt >= 3,
+          min_threshold: 3,
+          top_sources: userRole === 'admin'
+            ? extRows.slice(0, 4).map(r => ({ merchant_id: r.origin_merchant_id, name: r.origin_business_name || 'Local Store', count: Number(r.cnt) || 0 }))
+            : []
+        };
+      } catch (e) {}
+
       let totalViews = 0;
       let totalActions = 0;
       const actionCounts = {
@@ -5566,6 +5639,7 @@ Working this way is harder and more expensive. The actives still have to earn th
           in_store_redemptions: redemptionsCountRow?.count || 0,
           in_store_members_joined: membersCountRow?.count || 0,
           monthly_roi_email_enabled: !!merchant.monthly_roi_email_enabled,
+          network_cross_traffic: networkCrossTraffic,
           channels: {
             app: appChannelTotal,
             web: webChannelTotal,
@@ -5603,6 +5677,7 @@ Working this way is harder and more expensive. The actives still have to earn th
           }
         },
         actionsBreakdown: actionCounts,
+        network_cross_traffic: networkCrossTraffic,
         channelBreakdown: {
           app: appChannelTotal,
           web: webChannelTotal,
@@ -5626,6 +5701,7 @@ Working this way is harder and more expensive. The actives still have to earn th
             in_store_redemptions: redemptionsCountRow?.count || 0,
             in_store_members_joined: membersCountRow?.count || 0,
             monthly_roi_email_enabled: !!merchant.monthly_roi_email_enabled,
+            network_cross_traffic: networkCrossTraffic,
             channels: {
               app: appChannelTotal,
               web: webChannelTotal,
@@ -5815,6 +5891,79 @@ Working this way is harder and more expensive. The actives still have to earn th
             AND COALESCE(r.redeemed_at, r.issued_at) <= ${end}
         `;
         if (rRow) redemptionsCountRow = rRow;
+      } catch (e) {}
+
+      let networkCrossTraffic = {
+        external_members: 0,
+        origin_store_count: 0,
+        external_redemptions: 0,
+        eligible_to_display: false,
+        min_threshold: 3,
+        top_sources: []
+      };
+      try {
+        const extRows = await sql`
+          WITH first_joins AS (
+            SELECT DISTINCT ON (mm.user_id)
+              mm.user_id,
+              mm.merchant_id AS origin_merchant_id,
+              m.business_name AS origin_business_name
+            FROM "MerchantMember" mm
+            JOIN "Merchant" m ON m.id = mm.merchant_id
+            WHERE COALESCE(m.business_name, '') <> '[Deleted]'
+              AND COALESCE(m.billing_status, '') <> 'deleted'
+              AND COALESCE(m.account_blocked, false) = false
+              AND COALESCE(m.is_hidden, false) = false
+            ORDER BY mm.user_id ASC, mm.created_at ASC NULLS LAST, mm.id ASC
+          ),
+          ext_members AS (
+            SELECT fj.user_id, fj.origin_merchant_id, fj.origin_business_name
+            FROM "MerchantMember" mm
+            JOIN first_joins fj ON fj.user_id = mm.user_id
+            WHERE mm.merchant_id = ${targetMerchantId}
+              AND fj.origin_merchant_id <> ${targetMerchantId}
+              AND mm.created_at >= ${start}
+              AND mm.created_at <= ${end}
+          )
+          SELECT origin_merchant_id, origin_business_name, COUNT(DISTINCT user_id)::int AS cnt
+          FROM ext_members
+          GROUP BY origin_merchant_id, origin_business_name
+          ORDER BY cnt DESC, origin_business_name ASC
+        `;
+        const [extRedRow] = await sql`
+          WITH first_joins AS (
+            SELECT DISTINCT ON (mm.user_id)
+              mm.user_id,
+              mm.merchant_id AS origin_merchant_id
+            FROM "MerchantMember" mm
+            JOIN "Merchant" m ON m.id = mm.merchant_id
+            WHERE COALESCE(m.business_name, '') <> '[Deleted]'
+              AND COALESCE(m.billing_status, '') <> 'deleted'
+              AND COALESCE(m.account_blocked, false) = false
+              AND COALESCE(m.is_hidden, false) = false
+            ORDER BY mm.user_id ASC, mm.created_at ASC NULLS LAST, mm.id ASC
+          )
+          SELECT COUNT(*)::int AS cnt
+          FROM "Redemption" r
+          JOIN "Campaign" c ON c.id = r.campaign_id
+          JOIN first_joins fj ON fj.user_id = r.user_id
+          WHERE c.merchant_id = ${targetMerchantId}
+            AND fj.origin_merchant_id <> ${targetMerchantId}
+            AND (r.status = 'redeemed' OR r.redeemed = true)
+            AND COALESCE(r.redeemed_at, r.claimed_at, r.issued_at) >= ${start}
+            AND COALESCE(r.redeemed_at, r.claimed_at, r.issued_at) <= ${end}
+        `;
+        const totalExt = extRows.reduce((s, r) => s + (Number(r.cnt) || 0), 0);
+        networkCrossTraffic = {
+          external_members: totalExt,
+          origin_store_count: extRows.length,
+          external_redemptions: Number(extRedRow?.cnt) || 0,
+          eligible_to_display: totalExt >= 3,
+          min_threshold: 3,
+          top_sources: userRole === 'admin'
+            ? extRows.slice(0, 4).map(r => ({ merchant_id: r.origin_merchant_id, name: r.origin_business_name || 'Local Store', count: Number(r.cnt) || 0 }))
+            : []
+        };
       } catch (e) {}
 
       let totalViews = 0;
@@ -6218,6 +6367,333 @@ Working this way is harder and more expensive. The actives still have to earn th
           },
           merchants: formattedMerchants
         }
+      });
+    }
+
+    // ── GET /api/v1/admin/network-infographic ─────────────────────
+    if (method === 'GET' && (url.endsWith('/admin/network-infographic') || url === '/api/v1/admin/network-infographic')) {
+      const authHeader = req.headers.authorization;
+      const adminSecret = req.headers['x-admin-secret'];
+      const host = req.headers.host || '';
+      const isLocalHost = process.env.NODE_ENV !== 'production' && (host.includes('localhost') || host.includes('127.0.0.1'));
+      let isAdmin = isLocalHost || (adminSecret && adminSecret === process.env.ADMIN_SECRET);
+
+      if (!isAdmin && authHeader) {
+        try {
+          const token = authHeader.replace('Bearer ', '');
+          const payload = jwt.verify(token, process.env.JWT_SECRET);
+          if (payload.role === 'admin' || payload.isAdmin) isAdmin = true;
+        } catch (e) {}
+      }
+
+      if (!isAdmin) return send(res, 403, { success: false, error: 'Admin authorization required' });
+
+      const fullUrl = new URL(req.url, 'http://localhost');
+      const daysParam = (fullUrl.searchParams.get('days') || 'all').trim().toLowerCase();
+      const cityParam = (fullUrl.searchParams.get('city') || 'all').trim();
+      const includeHidden = fullUrl.searchParams.get('includeHidden') === 'true';
+
+      const daysNum = daysParam === '30' || daysParam === '90' ? parseInt(daysParam, 10) : null;
+      const cutoffMs = daysNum ? (Date.now() - daysNum * 86400000) : null;
+      const cityFilterLower = cityParam && cityParam.toLowerCase() !== 'all' ? cityParam.toLowerCase() : null;
+
+      const merchantRows = await sql`
+        SELECT
+          m.id,
+          m.business_name,
+          m.business_category,
+          COALESCE(m.is_hidden, false) AS is_hidden,
+          COALESCE(NULLIF(TRIM(loc.city), ''), NULLIF(TRIM(m.billing_city), ''), 'Online / Unspecified') AS city
+        FROM "Merchant" m
+        LEFT JOIN LATERAL (
+          SELECT ml.city
+          FROM "MerchantLocation" ml
+          WHERE ml.merchant_id = m.id
+          ORDER BY ml.is_active DESC, ml.created_at ASC
+          LIMIT 1
+        ) loc ON true
+        WHERE COALESCE(m.business_name, '') <> '[Deleted]'
+          AND COALESCE(m.billing_status, '') <> 'deleted'
+          AND COALESCE(m.account_blocked, false) = false
+          AND (${includeHidden} = true OR COALESCE(m.is_hidden, false) = false)
+      `;
+
+      const merchantMap = new Map();
+      for (const m of merchantRows) {
+        merchantMap.set(m.id, {
+          id: m.id,
+          name: m.business_name || 'Merchant',
+          category: m.business_category || 'Local Business',
+          city: m.city || 'Online / Unspecified',
+          isHidden: !!m.is_hidden,
+        });
+      }
+
+      const rawMemberships = await sql`
+        SELECT mm.user_id, mm.merchant_id, mm.created_at
+        FROM "MerchantMember" mm
+        ORDER BY mm.user_id ASC, mm.created_at ASC NULLS LAST, mm.id ASC
+      `;
+
+      const rawRedemptions = await sql`
+        SELECT r.user_id, c.merchant_id, COALESCE(r.redeemed_at, r.claimed_at, r.issued_at) AS event_at
+        FROM "Redemption" r
+        JOIN "Campaign" c ON c.id = r.campaign_id
+        WHERE r.redeemed = true
+      `;
+
+      const citySet = new Set();
+      const eligibleMemberships = [];
+      for (const mm of rawMemberships) {
+        const mInfo = merchantMap.get(mm.merchant_id);
+        if (!mInfo || !mm.user_id) continue;
+        citySet.add(mInfo.city);
+        eligibleMemberships.push({
+          userId: mm.user_id,
+          merchantId: mm.merchant_id,
+          createdMs: mm.created_at ? new Date(mm.created_at).getTime() : 0,
+        });
+      }
+      if (citySet.size === 0) {
+        for (const mInfo of merchantMap.values()) citySet.add(mInfo.city);
+      }
+      const availableCities = [...citySet].sort((a, b) => a.localeCompare(b));
+
+      // Step A: Derive each user's first-joined Gateway Store (Store #1) + time to Store #2 across all-time eligible joins
+      const userFirstJoin = new Map();
+      const userSecondJoinMs = new Map();
+      for (const mm of eligibleMemberships) {
+        if (!userFirstJoin.has(mm.userId)) {
+          userFirstJoin.set(mm.userId, { merchantId: mm.merchantId, createdMs: mm.createdMs });
+        } else if (!userSecondJoinMs.has(mm.userId)) {
+          const origin = userFirstJoin.get(mm.userId);
+          if (mm.merchantId !== origin.merchantId && mm.createdMs > 0 && origin.createdMs > 0) {
+            userSecondJoinMs.set(mm.userId, mm.createdMs);
+          }
+        }
+      }
+
+      // Step B: Filter memberships & redemptions by active date range and city
+      const inCity = (merchantId) => {
+        if (!cityFilterLower) return true;
+        const info = merchantMap.get(merchantId);
+        return info && info.city.toLowerCase() === cityFilterLower;
+      };
+      const inTime = (ms) => {
+        if (!cutoffMs) return true;
+        return ms > 0 && ms >= cutoffMs;
+      };
+
+      const scopedMemberships = eligibleMemberships.filter((mm) => inTime(mm.createdMs) && inCity(mm.merchantId));
+      const usersInScope = new Set();
+      const userMerchantPairs = new Map(); // userId -> Set(merchantId)
+      const gatewayUsers = new Map();      // originMerchantId -> Set(userId)
+      const beneficiaryUsers = new Map();  // destMerchantId -> Map(originMerchantId -> Set(userId))
+      const destTotalExternal = new Map(); // destMerchantId -> Set(userId)
+      const crossoverUsers = new Set();
+      const secondJoinDeltasDays = [];
+
+      for (const mm of scopedMemberships) {
+        usersInScope.add(mm.userId);
+        if (!userMerchantPairs.has(mm.userId)) userMerchantPairs.set(mm.userId, new Set());
+        userMerchantPairs.get(mm.userId).add(mm.merchantId);
+
+        const origin = userFirstJoin.get(mm.userId);
+        if (!origin) continue;
+
+        if (mm.merchantId === origin.merchantId && inTime(origin.createdMs) && inCity(origin.merchantId)) {
+          if (!gatewayUsers.has(origin.merchantId)) gatewayUsers.set(origin.merchantId, new Set());
+          gatewayUsers.get(origin.merchantId).add(mm.userId);
+        }
+
+        if (mm.merchantId !== origin.merchantId) {
+          crossoverUsers.add(mm.userId);
+          if (!destTotalExternal.has(mm.merchantId)) destTotalExternal.set(mm.merchantId, new Set());
+          destTotalExternal.get(mm.merchantId).add(mm.userId);
+
+          if (!beneficiaryUsers.has(mm.merchantId)) beneficiaryUsers.set(mm.merchantId, new Map());
+          const byOrigin = beneficiaryUsers.get(mm.merchantId);
+          if (!byOrigin.has(origin.merchantId)) byOrigin.set(origin.merchantId, new Set());
+          byOrigin.get(origin.merchantId).add(mm.userId);
+
+          const secondMs = userSecondJoinMs.get(mm.userId);
+          if (secondMs && origin.createdMs && secondMs >= origin.createdMs && secondMs === mm.createdMs) {
+            secondJoinDeltasDays.push((secondMs - origin.createdMs) / 86400000);
+          }
+        }
+      }
+
+      // Include any user who has >= 2 distinct merchants in scope even if date cutoff excluded origin
+      for (const [uid, mSet] of userMerchantPairs.entries()) {
+        if (mSet.size >= 2) crossoverUsers.add(uid);
+      }
+
+      // Redemptions in scope (cross-merchant redemptions at merchant != user's origin)
+      const crossRedeemersSet = new Set();
+      const externalRedemptionsByDest = new Map();
+      const pairRedemptions = new Map(); // `${originId}::${destId}` -> count
+      for (const r of rawRedemptions) {
+        if (!merchantMap.has(r.merchant_id) || !r.user_id) continue;
+        const evMs = r.event_at ? new Date(r.event_at).getTime() : 0;
+        if (!inTime(evMs) || !inCity(r.merchant_id)) continue;
+        const origin = userFirstJoin.get(r.user_id);
+        if (!origin || r.merchant_id === origin.merchantId) continue;
+
+        crossRedeemersSet.add(r.user_id);
+        externalRedemptionsByDest.set(r.merchant_id, (externalRedemptionsByDest.get(r.merchant_id) || 0) + 1);
+        const pk = `${origin.merchantId}::${r.merchant_id}`;
+        pairRedemptions.set(pk, (pairRedemptions.get(pk) || 0) + 1);
+      }
+
+      const totalMembers = usersInScope.size;
+      let totalMemberships = 0;
+      for (const s of userMerchantPairs.values()) totalMemberships += s.size;
+      const crossoverCount = crossoverUsers.size;
+      const crossoverPct = totalMembers > 0 ? Math.round((crossoverCount / totalMembers) * 100) : 0;
+      const viralityMultiplier = totalMembers > 0 ? Number((totalMemberships / totalMembers).toFixed(2)) : 0;
+
+      const gatewayList = [...gatewayUsers.entries()]
+        .map(([merchantId, uSet]) => {
+          const info = merchantMap.get(merchantId);
+          return {
+            merchantId,
+            name: info?.name || 'Store',
+            city: info?.city || '',
+            category: info?.category || '',
+            count: uSet.size,
+            sharePct: totalMembers > 0 ? Math.round((uSet.size / totalMembers) * 100) : 0,
+          };
+        })
+        .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+
+      const beneficiaryList = [...destTotalExternal.entries()]
+        .map(([merchantId, uSet]) => {
+          const info = merchantMap.get(merchantId);
+          const originStoreCount = beneficiaryUsers.get(merchantId)?.size || 0;
+          return {
+            merchantId,
+            name: info?.name || 'Store',
+            city: info?.city || '',
+            category: info?.category || '',
+            count: uSet.size,
+            originStoreCount,
+            redemptions: externalRedemptionsByDest.get(merchantId) || 0,
+          };
+        })
+        .sort((a, b) => b.count - a.count || b.redemptions - a.redemptions || a.name.localeCompare(b.name));
+
+      // Top 8 stores for Heatmap Matrix ranked by combined gateway + beneficiary volume
+      const storeScore = new Map();
+      for (const g of gatewayList) storeScore.set(g.merchantId, (storeScore.get(g.merchantId) || 0) + g.count);
+      for (const b of beneficiaryList) storeScore.set(b.merchantId, (storeScore.get(b.merchantId) || 0) + b.count);
+
+      const matrixStoreIds = [...storeScore.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 8)
+        .map(([id]) => id);
+
+      const matrixStores = matrixStoreIds.map((id) => {
+        const info = merchantMap.get(id);
+        return { id, name: info?.name || 'Store', city: info?.city || '' };
+      });
+
+      let topPair = null;
+      const cells = matrixStoreIds.map((rowId) =>
+        matrixStoreIds.map((colId) => {
+          if (rowId === colId) return 0;
+          const cnt = beneficiaryUsers.get(colId)?.get(rowId)?.size || 0;
+          if (!topPair || cnt > topPair.count) {
+            topPair = {
+              originId: rowId,
+              originName: merchantMap.get(rowId)?.name || 'Store',
+              destId: colId,
+              destName: merchantMap.get(colId)?.name || 'Store',
+              count: cnt,
+            };
+          }
+          return cnt;
+        })
+      );
+      const redemptionCells = matrixStoreIds.map((rowId) =>
+        matrixStoreIds.map((colId) => (rowId === colId ? 0 : (pairRedemptions.get(`${rowId}::${colId}`) || 0)))
+      );
+
+      // Exact median days from Store #1 -> Store #2
+      let medianDaysToSecondStore = null;
+      if (secondJoinDeltasDays.length > 0) {
+        const sortedDeltas = [...secondJoinDeltasDays].sort((a, b) => a - b);
+        const mid = Math.floor(sortedDeltas.length / 2);
+        const rawMed = sortedDeltas.length % 2 === 0
+          ? (sortedDeltas[mid - 1] + sortedDeltas[mid]) / 2
+          : sortedDeltas[mid];
+        medianDaysToSecondStore = Number(rawMed.toFixed(1));
+      }
+
+      // Per-store Merchant Network ROI Impact Card payloads
+      const impactStoreIds = new Set([
+        ...beneficiaryList.map((b) => b.merchantId),
+        ...gatewayList.slice(0, 8).map((g) => g.merchantId),
+      ]);
+      const merchantImpact = [...impactStoreIds]
+        .map((merchantId) => {
+          const info = merchantMap.get(merchantId);
+          const extCount = destTotalExternal.get(merchantId)?.size || 0;
+          const byOrigin = beneficiaryUsers.get(merchantId) || new Map();
+          const topSources = [...byOrigin.entries()]
+            .map(([originId, uSet]) => ({
+              merchantId: originId,
+              name: merchantMap.get(originId)?.name || 'Local Store',
+              count: uSet.size,
+            }))
+            .sort((a, b) => b.count - a.count)
+            .slice(0, 4);
+          return {
+            merchantId,
+            name: info?.name || 'Store',
+            city: info?.city || '',
+            externalMembers: extCount,
+            externalRedemptions: externalRedemptionsByDest.get(merchantId) || 0,
+            originStoreCount: byOrigin.size,
+            selfAcquiredMembers: gatewayUsers.get(merchantId)?.size || 0,
+            topSources,
+          };
+        })
+        .sort((a, b) => b.externalMembers - a.externalMembers || b.selfAcquiredMembers - a.selfAcquiredMembers);
+
+      return send(res, 200, {
+        success: true,
+        data: {
+          filters: {
+            days: daysNum || 'all',
+            city: cityFilterLower ? cityParam : 'all',
+            includeHidden,
+            availableCities,
+            eligibleMerchantCount: merchantMap.size,
+          },
+          kpis: {
+            totalMembers,
+            totalMemberships,
+            crossoverMembers: crossoverCount,
+            crossoverPct,
+            viralityMultiplier,
+            topGateway: gatewayList[0] || null,
+          },
+          gateways: gatewayList.slice(0, 8),
+          beneficiaries: beneficiaryList.slice(0, 8),
+          matrix: {
+            stores: matrixStores,
+            cells,
+            redemptionCells,
+            topPair: topPair && topPair.count > 0 ? topPair : null,
+          },
+          funnel: {
+            step1Joined: totalMembers,
+            step2CrossJoined: crossoverCount,
+            step3CrossRedeemed: crossRedeemersSet.size,
+            medianDaysToSecondStore,
+          },
+          merchantImpact,
+        },
       });
     }
 
