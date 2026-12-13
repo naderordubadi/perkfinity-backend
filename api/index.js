@@ -35,6 +35,13 @@ const {
   sendTrialAlertEmail
 } = require('./_trial-helpers');
 
+const {
+  parsePTDateBounds,
+  computeMerchantNetworkCrossTraffic,
+  buildNetworkCrossTrafficEmailBlock,
+  runMonthlyRoiDigest
+} = require('./_monthly-roi-email');
+
 // ── Firebase Admin Init ──────────────────────────────────────────
 const admin = require('firebase-admin');
 const fs = require('fs');
@@ -5211,11 +5218,12 @@ Working this way is harder and more expensive. The actives still have to earn th
       try {
         const settings = await sql`
           SELECT key, value FROM "SystemSetting"
-          WHERE key IN ('roi_feature_merchants_enabled', 'roi_feature_reps_enabled');
+          WHERE key IN ('roi_feature_merchants_enabled', 'roi_feature_reps_enabled', 'roi_monthly_emails_enabled');
         `;
         const map = {
           roi_feature_merchants_enabled: false,
-          roi_feature_reps_enabled: false
+          roi_feature_reps_enabled: false,
+          roi_monthly_emails_enabled: false
         };
         for (const s of settings) {
           map[s.key] = s.value === 'true';
@@ -5223,14 +5231,16 @@ Working this way is harder and more expensive. The actives still have to earn th
         return send(res, 200, {
           success: true,
           roi_merchants_enabled: map.roi_feature_merchants_enabled,
-          roi_reps_enabled: map.roi_feature_reps_enabled
+          roi_reps_enabled: map.roi_feature_reps_enabled,
+          roi_monthly_emails_enabled: map.roi_monthly_emails_enabled
         });
       } catch (err) {
         console.error('Error fetching public features:', err.message);
         return send(res, 200, {
           success: true,
           roi_merchants_enabled: false,
-          roi_reps_enabled: false
+          roi_reps_enabled: false,
+          roi_monthly_emails_enabled: false
         });
       }
     }
@@ -5256,11 +5266,12 @@ Working this way is harder and more expensive. The actives still have to earn th
       try {
         const settings = await sql`
           SELECT key, value FROM "SystemSetting"
-          WHERE key IN ('roi_feature_merchants_enabled', 'roi_feature_reps_enabled');
+          WHERE key IN ('roi_feature_merchants_enabled', 'roi_feature_reps_enabled', 'roi_monthly_emails_enabled');
         `;
         const map = {
           roi_feature_merchants_enabled: false,
-          roi_feature_reps_enabled: false
+          roi_feature_reps_enabled: false,
+          roi_monthly_emails_enabled: false
         };
         for (const s of settings) {
           map[s.key] = s.value === 'true';
@@ -5268,7 +5279,8 @@ Working this way is harder and more expensive. The actives still have to earn th
         return send(res, 200, {
           success: true,
           roi_merchants_enabled: map.roi_feature_merchants_enabled,
-          roi_reps_enabled: map.roi_feature_reps_enabled
+          roi_reps_enabled: map.roi_feature_reps_enabled,
+          roi_monthly_emails_enabled: map.roi_monthly_emails_enabled
         });
       } catch (err) {
         console.error('Error fetching admin roi toggles:', err);
@@ -5297,6 +5309,7 @@ Working this way is harder and more expensive. The actives still have to earn th
       const body = req.body || {};
       const merchantsVal = body.roi_merchants_enabled !== undefined ? String(!!body.roi_merchants_enabled) : null;
       const repsVal = body.roi_reps_enabled !== undefined ? String(!!body.roi_reps_enabled) : null;
+      const emailsVal = body.roi_monthly_emails_enabled !== undefined ? String(!!body.roi_monthly_emails_enabled) : null;
 
       try {
         if (merchantsVal !== null) {
@@ -5313,14 +5326,22 @@ Working this way is harder and more expensive. The actives still have to earn th
             ON CONFLICT ("key") DO UPDATE SET "value" = ${repsVal}, "updated_at" = NOW();
           `;
         }
+        if (emailsVal !== null) {
+          await sql`
+            INSERT INTO "SystemSetting" ("key", "value", "updated_at")
+            VALUES ('roi_monthly_emails_enabled', ${emailsVal}, NOW())
+            ON CONFLICT ("key") DO UPDATE SET "value" = ${emailsVal}, "updated_at" = NOW();
+          `;
+        }
 
         const settings = await sql`
           SELECT key, value FROM "SystemSetting"
-          WHERE key IN ('roi_feature_merchants_enabled', 'roi_feature_reps_enabled');
+          WHERE key IN ('roi_feature_merchants_enabled', 'roi_feature_reps_enabled', 'roi_monthly_emails_enabled');
         `;
         const map = {
           roi_feature_merchants_enabled: false,
-          roi_feature_reps_enabled: false
+          roi_feature_reps_enabled: false,
+          roi_monthly_emails_enabled: false
         };
         for (const s of settings) {
           map[s.key] = s.value === 'true';
@@ -5328,7 +5349,8 @@ Working this way is harder and more expensive. The actives still have to earn th
         return send(res, 200, {
           success: true,
           roi_merchants_enabled: map.roi_feature_merchants_enabled,
-          roi_reps_enabled: map.roi_feature_reps_enabled
+          roi_reps_enabled: map.roi_feature_reps_enabled,
+          roi_monthly_emails_enabled: map.roi_monthly_emails_enabled
         });
       } catch (err) {
         console.error('Error saving admin roi toggles:', err);
@@ -5405,8 +5427,7 @@ Working this way is harder and more expensive. The actives still have to earn th
         return send(res, 404, { success: false, error: 'Merchant not found' });
       }
 
-      const start = startDateStr ? new Date(startDateStr + 'T00:00:00.000Z') : new Date('2020-01-01T00:00:00.000Z');
-      const end = endDateStr ? new Date(endDateStr + 'T23:59:59.999Z') : new Date();
+      const { start, end } = parsePTDateBounds(startDateStr, endDateStr);
 
       const tier = merchant.subscription_tier || 'free';
       const isDetailedTier = ['growth', 'scale', 'online_growth', 'online_scale', 'hybrid_growth', 'hybrid_scale', 'enterprise', 'premium'].includes(tier.toLowerCase()) || userRole === 'admin' || userRole === 'rep';
@@ -5460,78 +5481,13 @@ Working this way is harder and more expensive. The actives still have to earn th
         if (rRow) redemptionsCountRow = rRow;
       } catch (e) {}
 
-      let networkCrossTraffic = {
-        external_members: 0,
-        origin_store_count: 0,
-        external_redemptions: 0,
-        eligible_to_display: false,
-        min_threshold: 3,
-        top_sources: []
-      };
-      try {
-        const extRows = await sql`
-          WITH first_joins AS (
-            SELECT DISTINCT ON (mm.user_id)
-              mm.user_id,
-              mm.merchant_id AS origin_merchant_id,
-              m.business_name AS origin_business_name
-            FROM "MerchantMember" mm
-            JOIN "Merchant" m ON m.id = mm.merchant_id
-            WHERE COALESCE(m.business_name, '') <> '[Deleted]'
-              AND COALESCE(m.billing_status, '') <> 'deleted'
-              AND COALESCE(m.account_blocked, false) = false
-              AND COALESCE(m.is_hidden, false) = false
-            ORDER BY mm.user_id ASC, mm.created_at ASC NULLS LAST, mm.id ASC
-          ),
-          ext_members AS (
-            SELECT fj.user_id, fj.origin_merchant_id, fj.origin_business_name
-            FROM "MerchantMember" mm
-            JOIN first_joins fj ON fj.user_id = mm.user_id
-            WHERE mm.merchant_id = ${targetMerchantId}
-              AND fj.origin_merchant_id <> ${targetMerchantId}
-              AND mm.created_at >= ${start}
-              AND mm.created_at <= ${end}
-          )
-          SELECT origin_merchant_id, origin_business_name, COUNT(DISTINCT user_id)::int AS cnt
-          FROM ext_members
-          GROUP BY origin_merchant_id, origin_business_name
-          ORDER BY cnt DESC, origin_business_name ASC
-        `;
-        const [extRedRow] = await sql`
-          WITH first_joins AS (
-            SELECT DISTINCT ON (mm.user_id)
-              mm.user_id,
-              mm.merchant_id AS origin_merchant_id
-            FROM "MerchantMember" mm
-            JOIN "Merchant" m ON m.id = mm.merchant_id
-            WHERE COALESCE(m.business_name, '') <> '[Deleted]'
-              AND COALESCE(m.billing_status, '') <> 'deleted'
-              AND COALESCE(m.account_blocked, false) = false
-              AND COALESCE(m.is_hidden, false) = false
-            ORDER BY mm.user_id ASC, mm.created_at ASC NULLS LAST, mm.id ASC
-          )
-          SELECT COUNT(*)::int AS cnt
-          FROM "Redemption" r
-          JOIN "Campaign" c ON c.id = r.campaign_id
-          JOIN first_joins fj ON fj.user_id = r.user_id
-          WHERE c.merchant_id = ${targetMerchantId}
-            AND fj.origin_merchant_id <> ${targetMerchantId}
-            AND (r.status = 'redeemed' OR r.redeemed = true)
-            AND COALESCE(r.redeemed_at, r.claimed_at, r.issued_at) >= ${start}
-            AND COALESCE(r.redeemed_at, r.claimed_at, r.issued_at) <= ${end}
-        `;
-        const totalExt = extRows.reduce((s, r) => s + (Number(r.cnt) || 0), 0);
-        networkCrossTraffic = {
-          external_members: totalExt,
-          origin_store_count: extRows.length,
-          external_redemptions: Number(extRedRow?.cnt) || 0,
-          eligible_to_display: totalExt >= 3,
-          min_threshold: 3,
-          top_sources: userRole === 'admin'
-            ? extRows.slice(0, 4).map(r => ({ merchant_id: r.origin_merchant_id, name: r.origin_business_name || 'Local Store', count: Number(r.cnt) || 0 }))
-            : []
-        };
-      } catch (e) {}
+      const networkCrossTraffic = await computeMerchantNetworkCrossTraffic(
+        sql,
+        targetMerchantId,
+        start,
+        end,
+        userRole === 'admin'
+      );
 
       let totalViews = 0;
       let totalActions = 0;
@@ -5839,11 +5795,9 @@ Working this way is harder and more expensive. The actives still have to earn th
         return send(res, 400, { success: false, error: 'A valid recipient email address is required.' });
       }
 
-      // Default to last 30 days or specified period
-      let start = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-      let end = new Date();
-      if (body.start_date) start = new Date(body.start_date + 'T00:00:00.000Z');
-      if (body.end_date) end = new Date(body.end_date + 'T23:59:59.999Z');
+      // Default to last 30 days or specified period in Pacific Time
+      const defaultStart = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+      const { start, end } = parsePTDateBounds(body.start_date, body.end_date, defaultStart.toISOString());
 
       const clicks = await sql`
         SELECT platform, source, action_type, created_at
@@ -5893,78 +5847,13 @@ Working this way is harder and more expensive. The actives still have to earn th
         if (rRow) redemptionsCountRow = rRow;
       } catch (e) {}
 
-      let networkCrossTraffic = {
-        external_members: 0,
-        origin_store_count: 0,
-        external_redemptions: 0,
-        eligible_to_display: false,
-        min_threshold: 3,
-        top_sources: []
-      };
-      try {
-        const extRows = await sql`
-          WITH first_joins AS (
-            SELECT DISTINCT ON (mm.user_id)
-              mm.user_id,
-              mm.merchant_id AS origin_merchant_id,
-              m.business_name AS origin_business_name
-            FROM "MerchantMember" mm
-            JOIN "Merchant" m ON m.id = mm.merchant_id
-            WHERE COALESCE(m.business_name, '') <> '[Deleted]'
-              AND COALESCE(m.billing_status, '') <> 'deleted'
-              AND COALESCE(m.account_blocked, false) = false
-              AND COALESCE(m.is_hidden, false) = false
-            ORDER BY mm.user_id ASC, mm.created_at ASC NULLS LAST, mm.id ASC
-          ),
-          ext_members AS (
-            SELECT fj.user_id, fj.origin_merchant_id, fj.origin_business_name
-            FROM "MerchantMember" mm
-            JOIN first_joins fj ON fj.user_id = mm.user_id
-            WHERE mm.merchant_id = ${targetMerchantId}
-              AND fj.origin_merchant_id <> ${targetMerchantId}
-              AND mm.created_at >= ${start}
-              AND mm.created_at <= ${end}
-          )
-          SELECT origin_merchant_id, origin_business_name, COUNT(DISTINCT user_id)::int AS cnt
-          FROM ext_members
-          GROUP BY origin_merchant_id, origin_business_name
-          ORDER BY cnt DESC, origin_business_name ASC
-        `;
-        const [extRedRow] = await sql`
-          WITH first_joins AS (
-            SELECT DISTINCT ON (mm.user_id)
-              mm.user_id,
-              mm.merchant_id AS origin_merchant_id
-            FROM "MerchantMember" mm
-            JOIN "Merchant" m ON m.id = mm.merchant_id
-            WHERE COALESCE(m.business_name, '') <> '[Deleted]'
-              AND COALESCE(m.billing_status, '') <> 'deleted'
-              AND COALESCE(m.account_blocked, false) = false
-              AND COALESCE(m.is_hidden, false) = false
-            ORDER BY mm.user_id ASC, mm.created_at ASC NULLS LAST, mm.id ASC
-          )
-          SELECT COUNT(*)::int AS cnt
-          FROM "Redemption" r
-          JOIN "Campaign" c ON c.id = r.campaign_id
-          JOIN first_joins fj ON fj.user_id = r.user_id
-          WHERE c.merchant_id = ${targetMerchantId}
-            AND fj.origin_merchant_id <> ${targetMerchantId}
-            AND (r.status = 'redeemed' OR r.redeemed = true)
-            AND COALESCE(r.redeemed_at, r.claimed_at, r.issued_at) >= ${start}
-            AND COALESCE(r.redeemed_at, r.claimed_at, r.issued_at) <= ${end}
-        `;
-        const totalExt = extRows.reduce((s, r) => s + (Number(r.cnt) || 0), 0);
-        networkCrossTraffic = {
-          external_members: totalExt,
-          origin_store_count: extRows.length,
-          external_redemptions: Number(extRedRow?.cnt) || 0,
-          eligible_to_display: totalExt >= 3,
-          min_threshold: 3,
-          top_sources: userRole === 'admin'
-            ? extRows.slice(0, 4).map(r => ({ merchant_id: r.origin_merchant_id, name: r.origin_business_name || 'Local Store', count: Number(r.cnt) || 0 }))
-            : []
-        };
-      } catch (e) {}
+      const networkCrossTraffic = await computeMerchantNetworkCrossTraffic(
+        sql,
+        targetMerchantId,
+        start,
+        end,
+        userRole === 'admin'
+      );
 
       let totalViews = 0;
       let totalActions = 0;
@@ -6044,7 +5933,9 @@ Working this way is harder and more expensive. The actives still have to earn th
       const repEmail = repContractor?.email || 'support@perkfinity.net';
       const repPhone = repContractor?.phone || '';
 
-      const periodLabel = `${start.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })} – ${end.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}`;
+      const periodLabel = `${start.toLocaleDateString('en-US', { timeZone: 'America/Los_Angeles', month: 'short', day: 'numeric', year: 'numeric' })} – ${end.toLocaleDateString('en-US', { timeZone: 'America/Los_Angeles', month: 'short', day: 'numeric', year: 'numeric' })}`;
+      const repEmailNetCross = await computeMerchantNetworkCrossTraffic(sql, targetMerchantId, start, end, false);
+      const repEmailNetCrossHtml = buildNetworkCrossTrafficEmailBlock(repEmailNetCross);
 
       const html = `
 <!DOCTYPE html>
@@ -6101,6 +5992,8 @@ Working this way is harder and more expensive. The actives still have to earn th
           </tr>
         </table>
       </div>
+
+      ${repEmailNetCrossHtml}
 
       ${(takeoverClicks > 0 || carouselClicks > 0 || merchant.is_app_sponsored || merchant.is_web_sponsored || merchant.is_fullpage_sponsored) ? `
       <div style="margin-bottom:28px;background:#fffbeb;border:1.5px solid #fde68a;border-radius:12px;padding:16px 20px;">
@@ -6234,8 +6127,7 @@ Working this way is harder and more expensive. The actives still have to earn th
       const fullUrl = new URL(req.url, 'http://localhost');
       const startDateStr = fullUrl.searchParams.get('startDate') || fullUrl.searchParams.get('start_date');
       const endDateStr = fullUrl.searchParams.get('endDate') || fullUrl.searchParams.get('end_date');
-      const start = startDateStr ? new Date(startDateStr + 'T00:00:00.000Z') : new Date('2020-01-01T00:00:00.000Z');
-      const end = endDateStr ? new Date(endDateStr + 'T23:59:59.999Z') : new Date();
+      const { start, end } = parsePTDateBounds(startDateStr, endDateStr);
 
       const summaryRows = await sql`
         SELECT 
@@ -6368,6 +6260,39 @@ Working this way is harder and more expensive. The actives still have to earn th
           merchants: formattedMerchants
         }
       });
+    }
+
+    // ── GET /api/v1/cron/send-monthly-roi-emails ──────────────────
+    if (method === 'GET' && (url.endsWith('/cron/send-monthly-roi-emails') || url === '/api/v1/cron/send-monthly-roi-emails')) {
+      const authHeader = req.headers.authorization || '';
+      const adminSecret = req.headers['x-admin-secret'];
+      const cronSecret = process.env.CRON_SECRET;
+
+      let authorized = false;
+      if (cronSecret && authHeader === `Bearer ${cronSecret}`) {
+        authorized = true;
+      } else if (adminSecret && adminSecret === process.env.ADMIN_SECRET) {
+        authorized = true;
+      } else if (authHeader.startsWith('Bearer ')) {
+        try {
+          const payload = jwt.verify(authHeader.replace('Bearer ', ''), process.env.JWT_SECRET);
+          if (payload.role === 'admin' || payload.isAdmin) authorized = true;
+        } catch (e) {}
+      }
+
+      if (!authorized) {
+        return send(res, 401, { success: false, error: 'Unauthorized' });
+      }
+
+      try {
+        const fullUrl = new URL(req.url, 'http://localhost');
+        const dryRun = fullUrl.searchParams.get('dryRun') === 'true';
+        const summary = await runMonthlyRoiDigest(sql, { SibApiV3Sdk, dryRun });
+        return send(res, 200, { success: true, ...summary });
+      } catch (err) {
+        console.error('[Cron:MonthlyROI] Fatal error:', err);
+        return send(res, 500, { success: false, error: err?.message || 'Internal server error' });
+      }
     }
 
     // ── GET /api/v1/admin/network-infographic ─────────────────────
