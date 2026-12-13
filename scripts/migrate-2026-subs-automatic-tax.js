@@ -50,6 +50,12 @@ async function main() {
   const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
   console.log(`\n[SB 122 Subscription Migration] Mode: ${EXECUTE ? 'LIVE EXECUTE' : 'DRY-RUN (no writes)'}\n`);
 
+  // Pre-load product tax codes so we stay within Stripe's 4-level expand limit
+  const productTaxCodeById = new Map();
+  for await (const prod of stripe.products.list({ limit: 100 })) {
+    if (prod?.id) productTaxCodeById.set(prod.id, prod.tax_code || null);
+  }
+
   let enabledCount = 0;
   let alreadyTaxed = 0;
   let skippedAnnualGrandfathered = 0;
@@ -60,7 +66,7 @@ async function main() {
   for await (const sub of stripe.subscriptions.list({
     status: 'active',
     limit: 100,
-    expand: ['data.customer', 'data.items.data.price.product'],
+    expand: ['data.customer'],
   })) {
     const cust = sub.customer && typeof sub.customer === 'object' ? sub.customer : null;
     const custLabel = cust ? `${cust.name || cust.email || cust.id} (${cust.id})` : String(sub.customer);
@@ -73,7 +79,6 @@ async function main() {
 
     const items = sub.items?.data || [];
     const priceIds = items.map((i) => i.price?.id).filter(Boolean);
-    const productObjs = items.map((i) => (typeof i.price?.product === 'object' ? i.price.product : null)).filter(Boolean);
     const productIds = items
       .map((i) => (typeof i.price?.product === 'string' ? i.price.product : i.price?.product?.id))
       .filter(Boolean);
@@ -83,7 +88,7 @@ async function main() {
       sub.metadata?.is_sponsor_purchase === 'true' ||
       priceIds.some((id) => SPONSOR_PRICE_IDS.has(id)) ||
       productIds.some((id) => SPONSOR_PRODUCT_IDS.has(id)) ||
-      productObjs.some((p) => p?.tax_code === 'txcd_20060002');
+      productIds.some((id) => productTaxCodeById.get(id) === 'txcd_20060002');
 
     if (isSponsor) {
       skippedSponsor++;
