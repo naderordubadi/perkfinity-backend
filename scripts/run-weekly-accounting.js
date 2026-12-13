@@ -10,6 +10,7 @@ const fs = require('fs');
 const path = require('path');
 const dotenv = require('dotenv');
 const Stripe = require('stripe');
+const { extractInvoiceTaxSplit } = require('../api/lib/stripe-tax');
 
 // 1. Force load PRODUCTION environment
 const prodEnvPath = path.resolve(__dirname, '../.env.production');
@@ -82,10 +83,11 @@ async function runWeeklyAudit() {
 
   for (const inv of invoices.data) {
     if (inv.status !== 'paid') continue;
-    const totalPaid = inv.amount_paid / 100;
-    const taxAmt = (inv.tax || 0) / 100;
-    const preTaxRev = Math.round((totalPaid - taxAmt) * 100) / 100;
-    const isSubscription = inv.lines?.data?.some(l => l.description?.includes('Starter') || l.description?.includes('Growth') || l.description?.includes('Scale') || l.description?.includes('Tier 1'));
+    const split = extractInvoiceTaxSplit(inv);
+    const totalPaid = split.totalPaidCents / 100;
+    const taxAmt = split.taxCents / 100;
+    const preTaxRev = split.subtotalCents / 100;
+    const isSubscription = inv.lines?.data?.some(l => l.description?.includes('Starter') || l.description?.includes('Growth') || l.description?.includes('Scale') || l.description?.includes('Tier 1') || l.description?.includes('Connect') || l.description?.includes('Lifetime'));
     const isCarousel = inv.lines?.data?.some(l => l.description?.includes('Everywhere Bundle') || l.description?.includes('Carousel') || l.description?.includes('Sponsored'));
 
     // Rep commission check: Unique Kitchen and Baths (20% of pre-tax subscription revenue ONLY)

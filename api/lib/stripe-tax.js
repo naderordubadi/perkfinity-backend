@@ -165,15 +165,31 @@ function extractInvoiceTaxSplit(obj) {
   }
 
   const totalPaidCents = Math.max(0, Number(obj.amount_paid ?? obj.total ?? 0));
-  const taxFromAmounts = Array.isArray(obj.total_tax_amounts)
+  const taxFromTotalTaxes = Array.isArray(obj.total_taxes)
+    ? obj.total_taxes.reduce((s, t) => s + Number(t?.amount || 0), 0)
+    : null;
+  const taxFromLegacyAmounts = Array.isArray(obj.total_tax_amounts)
     ? obj.total_tax_amounts.reduce((s, t) => s + Number(t?.amount || 0), 0)
-    : 0;
-  const taxCents = Math.max(0, obj.tax != null ? Number(obj.tax) : taxFromAmounts);
+    : null;
+
+  let taxCents = 0;
+  if (obj.tax != null) {
+    taxCents = Math.max(0, Number(obj.tax));
+  } else if (taxFromTotalTaxes != null) {
+    taxCents = Math.max(0, taxFromTotalTaxes);
+  } else if (taxFromLegacyAmounts != null) {
+    taxCents = Math.max(0, taxFromLegacyAmounts);
+  }
+
   const preTax =
     obj.total_excluding_tax != null
       ? Number(obj.total_excluding_tax)
       : (totalPaidCents > 0 ? (totalPaidCents - taxCents) : Number(obj.subtotal_excluding_tax ?? 0));
   const subtotalCents = Math.max(0, preTax);
+
+  if (taxCents === 0 && obj.total_excluding_tax != null && totalPaidCents > subtotalCents) {
+    taxCents = totalPaidCents - subtotalCents;
+  }
 
   return { subtotalCents, taxCents, totalPaidCents };
 }

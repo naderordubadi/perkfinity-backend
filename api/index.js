@@ -10120,7 +10120,11 @@ Working this way is harder and more expensive. The actives still have to earn th
 
       // Get invoice history
       const invoices = await sql`
-        SELECT id, stripe_invoice_id, amount_cents, currency, status, period_start, period_end, paid_at, created_at, revenue_type
+        SELECT id, stripe_invoice_id, amount_cents,
+               COALESCE(subtotal_cents, amount_cents)::int AS subtotal_cents,
+               COALESCE(tax_cents, 0)::int AS tax_cents,
+               COALESCE(total_paid_cents, amount_cents)::int AS total_paid_cents,
+               currency, status, period_start, period_end, paid_at, created_at, revenue_type
         FROM "Invoice"
         WHERE merchant_id = ${merchantId}
         ORDER BY created_at DESC
