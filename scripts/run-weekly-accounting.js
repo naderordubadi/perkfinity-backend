@@ -72,6 +72,7 @@ async function runWeeklyAudit() {
 
   let totalSubscriptionRev = 0;
   let totalCarouselRev = 0;
+  let totalSalesTaxCollected = 0;
   let totalProcessingFees = 0;
   let totalUsageFees = 0;
   let totalRepCommissions = 0;
@@ -81,27 +82,32 @@ async function runWeeklyAudit() {
 
   for (const inv of invoices.data) {
     if (inv.status !== 'paid') continue;
-    const gross = inv.amount_paid / 100;
+    const totalPaid = inv.amount_paid / 100;
+    const taxAmt = (inv.tax || 0) / 100;
+    const preTaxRev = Math.round((totalPaid - taxAmt) * 100) / 100;
     const isSubscription = inv.lines?.data?.some(l => l.description?.includes('Starter') || l.description?.includes('Growth') || l.description?.includes('Scale') || l.description?.includes('Tier 1'));
     const isCarousel = inv.lines?.data?.some(l => l.description?.includes('Everywhere Bundle') || l.description?.includes('Carousel') || l.description?.includes('Sponsored'));
 
-    // Rep commission check: Unique Kitchen and Baths (20%)
+    // Rep commission check: Unique Kitchen and Baths (20% of pre-tax subscription revenue ONLY)
     let repComm = 0;
     const isUniqueKitchen = inv.customer_name?.includes('Unique Kitchen') || inv.customer_email?.includes('maxrpmconstruction');
     if (isUniqueKitchen && isSubscription) {
-      repComm = Math.round(gross * 0.20 * 100) / 100;
+      repComm = Math.round(preTaxRev * 0.20 * 100) / 100;
       totalRepCommissions += repComm;
     }
 
-    if (isSubscription) totalSubscriptionRev += gross;
-    else if (isCarousel) totalCarouselRev += gross;
-    else totalSubscriptionRev += gross;
+    if (isSubscription) totalSubscriptionRev += preTaxRev;
+    else if (isCarousel) totalCarouselRev += preTaxRev;
+    else totalSubscriptionRev += preTaxRev;
+    totalSalesTaxCollected += taxAmt;
 
     itemizedList.push({
       date: new Date(inv.created * 1000).toISOString().slice(0,10),
       customer: inv.customer_name || inv.customer_email,
       description: inv.lines?.data?.map(l => l.description).join(', '),
-      amount: gross,
+      amount: preTaxRev,
+      taxCollected: taxAmt,
+      totalPaid: totalPaid,
       repCommission: repComm,
       invoiceId: inv.id,
       chargeId: inv.charge
@@ -117,14 +123,19 @@ async function runWeeklyAudit() {
     }
   }
 
-  const totalGrossRev = totalSubscriptionRev + totalCarouselRev;
+  const totalPreTaxRev = totalSubscriptionRev + totalCarouselRev;
+  const totalGrossCash = totalPreTaxRev + totalSalesTaxCollected;
   const totalCogsFees = totalProcessingFees + totalUsageFees;
-  netStripeClearing = totalGrossRev - totalCogsFees;
+  netStripeClearing = totalGrossCash - totalCogsFees;
 
   console.log(`📊 REVENUE & EXPENSE TOTALS:`);
-  console.log(`   - Subscription Revenue (4000-1): $${totalSubscriptionRev.toFixed(2)}`);
+  console.log(`   - Subscription Revenue (4000-1, Pre-Tax): $${totalSubscriptionRev.toFixed(2)}`);
   console.log(`   - Carousel Ad Sponsorships (4000-8): $${totalCarouselRev.toFixed(2)}`);
-  console.log(`   - Total Gross Revenue: $${totalGrossRev.toFixed(2)}`);
+  console.log(`   - Total Pre-Tax Revenue: $${totalPreTaxRev.toFixed(2)}`);
+  if (totalSalesTaxCollected > 0) {
+    console.log(`   - CA Sales Tax Payable Liability (2200): $${totalSalesTaxCollected.toFixed(2)}`);
+  }
+  console.log(`   - Gross Cash Collected: $${totalGrossCash.toFixed(2)}`);
   console.log(`   - Stripe Processing Fees: $${totalProcessingFees.toFixed(2)}`);
   console.log(`   - Stripe Billing Usage Fees: $${totalUsageFees.toFixed(2)}`);
   console.log(`   - Total COGS Stripe Fees (5000-1): $${totalCogsFees.toFixed(2)}`);
@@ -135,14 +146,19 @@ async function runWeeklyAudit() {
   console.log(`--------------------------------------------------------------------------------`);
   console.log(`Date: ${endDt.toISOString().slice(0,10)}`);
   console.log(`Name: Stripe Transactions & Rep Commission Accrual`);
-  console.log(`Memo: Live Weekly Stripe Revenue ($${totalGrossRev.toFixed(2)}), Fees ($${totalCogsFees.toFixed(2)}), & Rep Commission ($${totalRepCommissions.toFixed(2)}) (${startDt.toISOString().slice(0,10)} - ${endDt.toISOString().slice(0,10)})\n`);
+  console.log(`Memo: Live Weekly Stripe Pre-Tax Rev ($${totalPreTaxRev.toFixed(2)}), Sales Tax ($${totalSalesTaxCollected.toFixed(2)}), Fees ($${totalCogsFees.toFixed(2)}), & Rep Commission ($${totalRepCommissions.toFixed(2)}) (${startDt.toISOString().slice(0,10)} - ${endDt.toISOString().slice(0,10)})\n`);
 
   console.log(`| Account Number | Account Name                                | Debit    | Credit   |`);
   console.log(`| :---:          | :---                                        | :---:    | :---:    |`);
-  console.log(`| 1000-38        | Cash: Stripe-8118 Clearing                  | $${netStripeClearing.toFixed(2).padStart(7)} | —        |`);
+  if (netStripeClearing >= 0) {
+    console.log(`| 1000-38        | Cash: Stripe-8118 Clearing                  | $${netStripeClearing.toFixed(2).padStart(7)} | —        |`);
+  }
   console.log(`| 5000-1         | Cost of Goods Sold: Stripe Processing Fees  | $${totalCogsFees.toFixed(2).padStart(7)} | —        |`);
   if (totalRepCommissions > 0) {
     console.log(`| 6003-6         | Contractors: Independent Sales Reps         | $${totalRepCommissions.toFixed(2).padStart(7)} | —        |`);
+  }
+  if (netStripeClearing < 0) {
+    console.log(`| 1000-38        | Cash: Stripe-8118 Clearing                  | —        | $${Math.abs(netStripeClearing).toFixed(2).padStart(7)} |`);
   }
   if (totalSubscriptionRev > 0) {
     console.log(`| 4000-1         | Revenue: Perkfinity Subscription Revenue    | —        | $${totalSubscriptionRev.toFixed(2).padStart(7)} |`);
@@ -150,11 +166,14 @@ async function runWeeklyAudit() {
   if (totalCarouselRev > 0) {
     console.log(`| 4000-8         | Revenue: Carousel Ad Sponsorships           | —        | $${totalCarouselRev.toFixed(2).padStart(7)} |`);
   }
+  if (totalSalesTaxCollected > 0) {
+    console.log(`| 2200           | Sales Tax Payable (CDTFA Liability)         | —        | $${totalSalesTaxCollected.toFixed(2).padStart(7)} |`);
+  }
   if (totalRepCommissions > 0) {
     console.log(`| 2001-3         | Accrued Sales Commissions Payable           | —        | $${totalRepCommissions.toFixed(2).padStart(7)} |`);
   }
-  const totalDebits = netStripeClearing + totalCogsFees + totalRepCommissions;
-  const totalCredits = totalSubscriptionRev + totalCarouselRev + totalRepCommissions;
+  const totalDebits = (netStripeClearing > 0 ? netStripeClearing : 0) + totalCogsFees + totalRepCommissions;
+  const totalCredits = (netStripeClearing < 0 ? Math.abs(netStripeClearing) : 0) + totalSubscriptionRev + totalCarouselRev + totalRepCommissions;
   console.log(`| TOTAL          |                                             | $${totalDebits.toFixed(2).padStart(7)} | $${totalCredits.toFixed(2).padStart(7)} |`);
   console.log(`--------------------------------------------------------------------------------\n`);
 
@@ -163,6 +182,74 @@ async function runWeeklyAudit() {
     console.log(`   ${idx + 1}. [${it.date}] ${it.customer} — $${it.amount.toFixed(2)} (${it.description}) [Inv: ${it.invoiceId}]`);
   });
   console.log(``);
+
+  // Automatically sync 2026 YTD Live Stripe Ledger JSON & rebuild SafeBox In-House Excel Workbook
+  const ledgerDir = path.resolve(__dirname, '../../SafeBox-Accounting/04-Ledgers-And-Workbooks');
+  const pyScript = path.resolve(__dirname, '../../SafeBox-Accounting/build_safebox_accounting.py');
+  if (fs.existsSync(ledgerDir) && fs.existsSync(pyScript)) {
+    console.log(`🔄 Syncing 2026 YTD Live Stripe ledger & rebuilding SafeBox-Accounting-Master-2024-2026.xlsx...`);
+    const ytdStart = Math.floor(new Date('2026-01-01T00:00:00Z').getTime() / 1000);
+    const liveBal = await stripe.balance.retrieve();
+
+    let allBt = [];
+    let btAfter = undefined;
+    while (true) {
+      const p = await stripe.balanceTransactions.list({ created: { gte: ytdStart }, limit: 100, starting_after: btAfter });
+      allBt.push(...p.data);
+      if (!p.has_more) break;
+      btAfter = p.data[p.data.length - 1].id;
+    }
+    allBt.reverse();
+
+    let allInv = [];
+    let invAfter = undefined;
+    while (true) {
+      const p = await stripe.invoices.list({ created: { gte: ytdStart }, limit: 100, starting_after: invAfter });
+      allInv.push(...p.data);
+      if (!p.has_more) break;
+      invAfter = p.data[p.data.length - 1].id;
+    }
+
+    const stripeJsonPath = path.join(ledgerDir, 'stripe_2026_ledger.json');
+    fs.writeFileSync(stripeJsonPath, JSON.stringify({
+      fetched_at: new Date().toISOString(),
+      available_usd: ((liveBal.available || []).find(x => x.currency === 'usd')?.amount || 0) / 100,
+      pending_usd: ((liveBal.pending || []).find(x => x.currency === 'usd')?.amount || 0) / 100,
+      balance_transactions: allBt
+        .filter(t => !t.type.startsWith('payout_minimum_balance') && !t.type.startsWith('advance'))
+        .map(t => ({
+          id: t.id,
+          date: new Date(t.created * 1000).toISOString().slice(0, 10),
+          type: t.type,
+          amount: t.amount / 100,
+          fee: t.fee / 100,
+          net: t.net / 100,
+          description: t.description || '',
+          source: typeof t.source === 'string' ? t.source : (t.source?.id || '')
+        })),
+      paid_invoices: allInv
+        .filter(i => i.status === 'paid')
+        .map(i => ({
+          id: i.id,
+          date: new Date(i.created * 1000).toISOString().slice(0, 10),
+          customer_name: i.customer_name || '',
+          customer_email: i.customer_email || '',
+          amount_paid: i.amount_paid / 100,
+          charge: i.charge || '',
+          lines: (i.lines?.data || []).map(l => l.description || '').join('; ')
+        }))
+    }, null, 2));
+
+    const { execFileSync } = require('child_process');
+    const pyOut = execFileSync('python3', [pyScript], { encoding: 'utf8' });
+    console.log(pyOut);
+
+    const apeironScript = path.resolve(__dirname, '../../Apeiron-Accounting/build_apeiron_accounting.py');
+    if (fs.existsSync(apeironScript)) {
+      const apOut = execFileSync('python3', [apeironScript], { encoding: 'utf8' });
+      console.log(apOut);
+    }
+  }
 }
 
 runWeeklyAudit().catch(err => {

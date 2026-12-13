@@ -16,6 +16,7 @@
 
 const Stripe = require('stripe');
 const { neon } = require('@neondatabase/serverless');
+const { extractInvoiceTaxSplit } = require('../lib/stripe-tax');
 
 function resolveStripeSubscriptionPeriodEnd(sub, billingCycle = 'monthly') {
   const rawSec = Number(sub?.current_period_end || sub?.items?.data?.[0]?.current_period_end || 0);
@@ -260,14 +261,18 @@ module.exports = async (req, res) => {
             WHERE merchant_id = ${merchantId} AND campaign_type = 'initial' AND status = 'expired'
           `;
 
-          // Record the one-time POUF payment in the Invoice table
+          // Record the one-time POUF payment in the Invoice table (pre-tax subtotal stored in amount_cents & subtotal_cents)
+          const poufTaxSplit = extractInvoiceTaxSplit(session);
           await sql`
-            INSERT INTO "Invoice" (id, merchant_id, stripe_invoice_id, amount_cents, currency, status, period_start, period_end, paid_at, created_at, revenue_type)
+            INSERT INTO "Invoice" (id, merchant_id, stripe_invoice_id, amount_cents, subtotal_cents, tax_cents, total_paid_cents, currency, status, period_start, period_end, paid_at, created_at, revenue_type)
             VALUES (
               gen_random_uuid()::text,
               ${merchantId},
               COALESCE(${session.invoice}, ${session.id}),
-              ${session.amount_total ?? 0},
+              ${poufTaxSplit.subtotalCents},
+              ${poufTaxSplit.subtotalCents},
+              ${poufTaxSplit.taxCents},
+              ${poufTaxSplit.totalPaidCents},
               ${session.currency || 'usd'},
               'paid',
               NOW(),
@@ -276,7 +281,14 @@ module.exports = async (req, res) => {
               NOW(),
               'pouf'
             )
-            ON CONFLICT (stripe_invoice_id) DO UPDATE SET status = 'paid', paid_at = NOW(), revenue_type = 'pouf'
+            ON CONFLICT (stripe_invoice_id) DO UPDATE SET
+              amount_cents = EXCLUDED.amount_cents,
+              subtotal_cents = EXCLUDED.subtotal_cents,
+              tax_cents = EXCLUDED.tax_cents,
+              total_paid_cents = EXCLUDED.total_paid_cents,
+              status = 'paid',
+              paid_at = NOW(),
+              revenue_type = 'pouf'
           `;
 
           // Start commission attribution
@@ -470,14 +482,18 @@ module.exports = async (req, res) => {
           ? new Date(invoice.status_transitions.paid_at * 1000)
           : new Date();
 
-        // Record in Invoice table
+        // Record in Invoice table (store pre-tax subtotal in amount_cents & subtotal_cents so MRR/commissions stay tax-free)
+        const invTaxSplit = extractInvoiceTaxSplit(invoice);
         await sql`
-          INSERT INTO "Invoice" (id, merchant_id, stripe_invoice_id, amount_cents, currency, status, period_start, period_end, paid_at, created_at, revenue_type)
+          INSERT INTO "Invoice" (id, merchant_id, stripe_invoice_id, amount_cents, subtotal_cents, tax_cents, total_paid_cents, currency, status, period_start, period_end, paid_at, created_at, revenue_type)
           VALUES (
             gen_random_uuid()::text,
             ${merchant.id},
             ${invoice.id},
-            ${invoice.amount_paid ?? 0},
+            ${invTaxSplit.subtotalCents},
+            ${invTaxSplit.subtotalCents},
+            ${invTaxSplit.taxCents},
+            ${invTaxSplit.totalPaidCents},
             ${invoice.currency || 'usd'},
             'paid',
             ${periodStart},
@@ -486,7 +502,16 @@ module.exports = async (req, res) => {
             NOW(),
             ${revenueType}
           )
-          ON CONFLICT (stripe_invoice_id) DO UPDATE SET status = 'paid', paid_at = ${paidAtDate}, period_start = ${periodStart}, period_end = ${periodEnd}, revenue_type = ${revenueType}
+          ON CONFLICT (stripe_invoice_id) DO UPDATE SET
+            amount_cents = EXCLUDED.amount_cents,
+            subtotal_cents = EXCLUDED.subtotal_cents,
+            tax_cents = EXCLUDED.tax_cents,
+            total_paid_cents = EXCLUDED.total_paid_cents,
+            status = 'paid',
+            paid_at = ${paidAtDate},
+            period_start = ${periodStart},
+            period_end = ${periodEnd},
+            revenue_type = ${revenueType}
         `;
 
         // Start commission if there's an active attribution waiting for the first payment

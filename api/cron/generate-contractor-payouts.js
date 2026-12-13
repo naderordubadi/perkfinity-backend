@@ -176,13 +176,13 @@ module.exports = async (req, res) => {
               return d;
             })());
 
-        // ── Get invoices paid in this period ───────────────────────────────
+        // ── Get invoices paid in this period (strictly pre-tax revenue) ───
         const allInvs = await sql`
-          SELECT id, amount_cents, paid_at FROM "Invoice"
+          SELECT id, COALESCE(subtotal_cents, amount_cents)::int AS amount_cents, paid_at FROM "Invoice"
           WHERE merchant_id = ${ra.merchant_id}
             AND paid_at >= ${periodStart}
             AND paid_at <= ${periodEnd}
-            AND amount_cents > 0
+            AND COALESCE(subtotal_cents, amount_cents) > 0
             AND status = 'paid'
           ORDER BY paid_at ASC
         `;

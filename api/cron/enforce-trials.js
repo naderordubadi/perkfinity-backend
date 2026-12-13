@@ -21,6 +21,7 @@ const {
   buildFiveDayTrialWarningEmail,
   sendTrialAlertEmail
 } = require('../_trial-helpers');
+const { ensureStripeCustomerTaxAddress } = require('../lib/stripe-tax');
 
 function resolveStripePriceId(tier, billingCycle) {
   const isAnnual = billingCycle === 'annual';
@@ -151,12 +152,14 @@ async function runTrialEnforcement(sql, opts = {}) {
     if (hasCardOnFile && priceId) {
       try {
         const endDateKey = m.trial_ends_at ? new Date(m.trial_ends_at).toISOString().slice(0, 10) : 'now';
+        const canAutoTax = await ensureStripeCustomerTaxAddress(stripeClient, sql, m.id, m.stripe_customer_id);
         const sub = await stripeClient.subscriptions.create(
           {
             customer: m.stripe_customer_id,
             items: [{ price: priceId }],
             default_payment_method: m.stripe_payment_method_id,
             payment_behavior: 'error_if_incomplete',
+            ...(canAutoTax ? { automatic_tax: { enabled: true } } : {}),
             metadata: { merchant_id: m.id, trigger: 'trial_days_expired', billing_cycle: m.billing_cycle || 'monthly' }
           },
           { idempotencyKey: `trial-exp-${m.id}-${endDateKey}` }

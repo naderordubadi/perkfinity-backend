@@ -13,6 +13,13 @@ const cheerio = require('cheerio');
 const { geocodeLocation, shouldRegeocodeLocation } = require('./lib/_geocode');
 const { enrichMerchantSeo, normalizeMerchantWebsite } = require('./_seo-enrichment');
 const {
+  SAAS_TAX_CODE,
+  isStripeAutoTaxEnabled,
+  stripeAutoTaxCheckoutOptions,
+  ensureStripeCustomerTaxAddress,
+  extractInvoiceTaxSplit
+} = require('./lib/stripe-tax');
+const {
   toPositiveIntOrNull,
   toNonNegativeIntOrNull,
   getTierMemberCap,
@@ -365,12 +372,14 @@ async function checkAndTriggerAutoTierUpgrade(sql, merchantId) {
         if (STRIPE_KEY && priceId && merchant.stripe_customer_id && merchant.stripe_payment_method_id) {
           try {
             const stripeClient = Stripe(STRIPE_KEY);
+            const canAutoTaxPromo = await ensureStripeCustomerTaxAddress(stripeClient, sql, merchant.id, merchant.stripe_customer_id);
             const subscription = await stripeClient.subscriptions.create(
               {
                 customer: merchant.stripe_customer_id,
                 items: [{ price: priceId }],
                 default_payment_method: merchant.stripe_payment_method_id,
                 payment_behavior: 'error_if_incomplete',
+                ...(canAutoTaxPromo ? { automatic_tax: { enabled: true } } : {}),
                 metadata: { merchant_id: merchant.id, trigger: 'promo_member_limit' }
               },
               { idempotencyKey: `promo-cap-${merchant.id}-${legacyCap}` }
@@ -472,12 +481,14 @@ async function checkAndTriggerAutoTierUpgrade(sql, merchantId) {
         if (STRIPE_KEY && PRICE_ID && merchant.stripe_customer_id && merchant.stripe_payment_method_id) {
           try {
             const stripeClient = Stripe(STRIPE_KEY);
+            const canAutoTaxLegacy = await ensureStripeCustomerTaxAddress(stripeClient, sql, merchant.id, merchant.stripe_customer_id);
             const subscription = await stripeClient.subscriptions.create(
               {
                 customer: merchant.stripe_customer_id,
                 items: [{ price: PRICE_ID }],
                 default_payment_method: merchant.stripe_payment_method_id,
                 payment_behavior: 'error_if_incomplete',
+                ...(canAutoTaxLegacy ? { automatic_tax: { enabled: true } } : {}),
                 metadata: { merchant_id: merchant.id }
               },
               { idempotencyKey: `legacy-trial-cap-${merchant.id}-${limit}` }
@@ -3258,12 +3269,14 @@ Working this way is harder and more expensive. The actives still have to earn th
 
         let paidSub;
         try {
+          const canAutoTaxClaim = await ensureStripeCustomerTaxAddress(stripeClient, sql, merchantId, claimMerch.stripe_customer_id);
           paidSub = await stripeClient.subscriptions.create(
             {
               customer: claimMerch.stripe_customer_id,
               items: [{ price: immediatePriceId }],
               default_payment_method: payment_method_id,
               payment_behavior: 'error_if_incomplete',
+              ...(canAutoTaxClaim ? { automatic_tax: { enabled: true } } : {}),
               metadata: {
                 merchant_id: merchantId,
                 tier: finalTier,
@@ -3298,6 +3311,7 @@ Working this way is harder and more expensive. The actives still have to earn th
               payment_method_types: ['card'],
               line_items: [{ price: immediatePriceId, quantity: 1 }],
               mode: 'subscription',
+              ...stripeAutoTaxCheckoutOptions({ hasCustomer: true }),
               success_url: `${origin}/dashboard.html?reactivated=true&merchant_id=${merchantId}&session_id={CHECKOUT_SESSION_ID}`,
               cancel_url: `${origin}/dashboard.html`,
               metadata: {
@@ -6854,16 +6868,16 @@ Working this way is harder and more expensive. The actives still have to earn th
       const repPayoutsAll = await sql`SELECT status, total_cents, commission_cents, retainer_cents, milestone_bonus_cents, retention_bonus_cents, special_bonus_cents FROM "ContractorPayout" WHERE contractor_id = ${repId}`;
       const paid_cents = repPayoutsAll.filter(p => p.status === 'paid').reduce((s, p) => s + (p.total_cents || 0), 0);
 
-      // Real-time live commission from paid invoices for attributed merchants
+      // Real-time live commission from paid invoices (strictly pre-tax revenue)
       const liveEarnedInvoices = await sql`
-        SELECT i.id, i.amount_cents, i.paid_at, i.merchant_id
+        SELECT i.id, COALESCE(i.subtotal_cents, i.amount_cents)::int AS amount_cents, i.paid_at, i.merchant_id
         FROM "Invoice" i
         JOIN "ContractorMerchantAttribution" a ON a.merchant_id = i.merchant_id
         JOIN "Merchant" m ON m.id = a.merchant_id
         WHERE a.contractor_id = ${repId}
           AND a.commission_start_date IS NOT NULL
           AND i.status = 'paid'
-          AND i.amount_cents > 0
+          AND COALESCE(i.subtotal_cents, i.amount_cents) > 0
           AND m.subscription_tier NOT IN ('free_for_life', 'trial', 'free')
           AND (i.paid_at >= a.commission_start_date)
           AND (a.commission_end_date IS NULL OR i.paid_at <= a.commission_end_date)
@@ -7917,9 +7931,13 @@ Working this way is harder and more expensive. The actives still have to earn th
 
     // ── GET /api/v1/admin/billing ─────────────────────────────────
     if (method === 'GET' && url.endsWith('/admin/billing')) {
-      // Invoices with merchant names and billing details
+      // Invoices with merchant names and billing details (expose pre-tax subtotal_cents, tax_cents, total_paid_cents)
       const rawInvoices = await sql`
-        SELECT i.*, m.business_name as merchant_name, m.subscription_tier, m.next_billing_date as merchant_next_billing_date, 
+        SELECT i.*,
+               COALESCE(i.subtotal_cents, i.amount_cents)::int AS subtotal_cents,
+               COALESCE(i.tax_cents, 0)::int AS tax_cents,
+               COALESCE(i.total_paid_cents, i.amount_cents)::int AS total_paid_cents,
+               m.business_name as merchant_name, m.subscription_tier, m.next_billing_date as merchant_next_billing_date, 
                m.billing_status, m.billing_cycle, m.web_sponsored_until, m.app_sponsored_until, m.fullpage_sponsored_until
         FROM "Invoice" i
         LEFT JOIN "Merchant" m ON m.id = i.merchant_id
@@ -8020,7 +8038,7 @@ Working this way is harder and more expensive. The actives still have to earn th
           COALESCE(SUM(amount_cents) FILTER (WHERE billing_cycle = 'annual'), 0) AS arr_cents,
           COUNT(*) FILTER (WHERE billing_cycle = 'annual') AS annual_merchant_count
         FROM (
-          SELECT DISTINCT ON (i.merchant_id) i.amount_cents, m.billing_cycle
+          SELECT DISTINCT ON (i.merchant_id) COALESCE(i.subtotal_cents, i.amount_cents)::int AS amount_cents, m.billing_cycle
           FROM "Invoice" i
           JOIN "Merchant" m ON m.id = i.merchant_id
           WHERE i.status = 'paid'
@@ -8038,22 +8056,22 @@ Working this way is harder and more expensive. The actives still have to earn th
       const annualMerchantCount = parseInt(revenueResult.annual_merchant_count) || 0;
       const payingCount = parseInt(stats.paying_merchants) || 0;
 
-      // Segmented revenues from Invoice list
+      // Segmented pre-tax revenues from Invoice list
       const totalRevenue = invoices
         .filter(i => i.status === 'paid')
-        .reduce((sum, i) => sum + (parseInt(i.amount_cents) || 0), 0);
+        .reduce((sum, i) => sum + (parseInt(i.subtotal_cents ?? i.amount_cents) || 0), 0);
 
       const platformRevenue = invoices
         .filter(i => i.status === 'paid' && (i.revenue_type === 'platform' || !i.revenue_type))
-        .reduce((sum, i) => sum + (parseInt(i.amount_cents) || 0), 0);
+        .reduce((sum, i) => sum + (parseInt(i.subtotal_cents ?? i.amount_cents) || 0), 0);
 
       const sponsorshipRevenue = invoices
         .filter(i => i.status === 'paid' && i.revenue_type === 'sponsorship')
-        .reduce((sum, i) => sum + (parseInt(i.amount_cents) || 0), 0);
+        .reduce((sum, i) => sum + (parseInt(i.subtotal_cents ?? i.amount_cents) || 0), 0);
 
       const poufRevenue = invoices
         .filter(i => i.status === 'paid' && i.revenue_type === 'pouf')
-        .reduce((sum, i) => sum + (parseInt(i.amount_cents) || 0), 0);
+        .reduce((sum, i) => sum + (parseInt(i.subtotal_cents ?? i.amount_cents) || 0), 0);
 
       return send(res, 200, {
         success: true,
@@ -8837,30 +8855,37 @@ Working this way is harder and more expensive. The actives still have to earn th
               if (isPouf) {
                 // POUF: One-time charge via Invoice, no subscription
                 const priceObj = await stripeClient.prices.retrieve(priceId);
+                const canAutoTaxAdminPouf = await ensureStripeCustomerTaxAddress(stripeClient, sql, merchantId, merchant.stripe_customer_id);
                 await stripeClient.invoiceItems.create({
                   customer: merchant.stripe_customer_id,
                   amount: priceObj.unit_amount,
                   currency: priceObj.currency,
-                  description: 'Lifetime Access - ' + merchant.subscription_tier
+                  description: 'Lifetime Access - ' + merchant.subscription_tier,
+                  ...(canAutoTaxAdminPouf ? { tax_code: SAAS_TAX_CODE, tax_behavior: 'exclusive' } : {})
                 });
                 const invoice = await stripeClient.invoices.create({
                   customer: merchant.stripe_customer_id,
                   pending_invoice_items_behavior: 'include',
                   auto_advance: true,
+                  ...(canAutoTaxAdminPouf ? { automatic_tax: { enabled: true } } : {}),
                   metadata: { merchant_id: merchantId, trigger: 'admin_approval_pouf' }
                 });
-                await stripeClient.invoices.pay(invoice.id);
+                const paidAdminPoufInv = await stripeClient.invoices.pay(invoice.id);
+                const adminPoufSplit = extractInvoiceTaxSplit(paidAdminPoufInv);
                 // Mark promo code as used
                 await sql`UPDATE "AdminAccessCode" SET used = true, used_by = ${merchantId}, used_at = NOW() WHERE code = ${merchant.promo_code}`;
 
-                // Record the one-time POUF payment in the Invoice table
+                // Record the one-time POUF payment in the Invoice table (pre-tax stored in amount_cents & subtotal_cents)
                 await sql`
-                  INSERT INTO "Invoice" (id, merchant_id, stripe_invoice_id, amount_cents, currency, status, period_start, period_end, paid_at, created_at, revenue_type)
+                  INSERT INTO "Invoice" (id, merchant_id, stripe_invoice_id, amount_cents, subtotal_cents, tax_cents, total_paid_cents, currency, status, period_start, period_end, paid_at, created_at, revenue_type)
                   VALUES (
                     gen_random_uuid()::text,
                     ${merchantId},
                     ${invoice.id},
-                    ${priceObj.unit_amount},
+                    ${adminPoufSplit.subtotalCents || priceObj.unit_amount},
+                    ${adminPoufSplit.subtotalCents || priceObj.unit_amount},
+                    ${adminPoufSplit.taxCents},
+                    ${adminPoufSplit.totalPaidCents || priceObj.unit_amount},
                     ${priceObj.currency},
                     'paid',
                     NOW(),
@@ -8869,7 +8894,14 @@ Working this way is harder and more expensive. The actives still have to earn th
                     NOW(),
                     'pouf'
                   )
-                  ON CONFLICT (stripe_invoice_id) DO UPDATE SET status = 'paid', paid_at = NOW(), revenue_type = 'pouf'
+                  ON CONFLICT (stripe_invoice_id) DO UPDATE SET
+                    amount_cents = EXCLUDED.amount_cents,
+                    subtotal_cents = EXCLUDED.subtotal_cents,
+                    tax_cents = EXCLUDED.tax_cents,
+                    total_paid_cents = EXCLUDED.total_paid_cents,
+                    status = 'paid',
+                    paid_at = NOW(),
+                    revenue_type = 'pouf'
                 `;
 
                 // Start commission attribution
@@ -8880,12 +8912,14 @@ Working this way is harder and more expensive. The actives still have to earn th
                 `;
               } else {
                 // Standard: Recurring Subscription
+                const canAutoTaxAdminSub = await ensureStripeCustomerTaxAddress(stripeClient, sql, merchantId, merchant.stripe_customer_id);
                 const subscription = await stripeClient.subscriptions.create(
                   {
                     customer: merchant.stripe_customer_id,
                     items: [{ price: priceId }],
                     default_payment_method: merchant.stripe_payment_method_id,
                     payment_behavior: 'error_if_incomplete',
+                    ...(canAutoTaxAdminSub ? { automatic_tax: { enabled: true } } : {}),
                     metadata: { merchant_id: merchantId, trigger: 'admin_approval', billing_cycle: merchant.billing_cycle || 'monthly' }
                   },
                   { idempotencyKey: `admin-approve-${merchantId}` }
@@ -9287,6 +9321,9 @@ Working this way is harder and more expensive. The actives still have to earn th
           merchant_id TEXT NOT NULL REFERENCES "Merchant"(id),
           stripe_invoice_id TEXT UNIQUE,
           amount_cents INTEGER NOT NULL DEFAULT 2999,
+          subtotal_cents INTEGER,
+          tax_cents INTEGER NOT NULL DEFAULT 0,
+          total_paid_cents INTEGER,
           currency TEXT DEFAULT 'usd',
           status TEXT DEFAULT 'pending',
           period_start TIMESTAMPTZ,
@@ -9423,25 +9460,40 @@ Working this way is harder and more expensive. The actives still have to earn th
         if (isPouf) {
           // POUF: One-time charge via Invoice, no subscription
           const priceObj = await stripeClient.prices.retrieve(priceId);
+          const canAutoTaxConfirmPouf = await ensureStripeCustomerTaxAddress(stripeClient, sql, merchant_id, merchant.stripe_customer_id);
           await stripeClient.invoiceItems.create({
             customer: merchant.stripe_customer_id,
             amount: priceObj.unit_amount,
             currency: priceObj.currency,
-            description: 'Lifetime Access - ' + tier
+            description: 'Lifetime Access - ' + tier,
+            ...(canAutoTaxConfirmPouf ? { tax_code: SAAS_TAX_CODE, tax_behavior: 'exclusive' } : {})
           });
           const invoice = await stripeClient.invoices.create({
             customer: merchant.stripe_customer_id,
             pending_invoice_items_behavior: 'include',
             auto_advance: true,
+            ...(canAutoTaxConfirmPouf ? { automatic_tax: { enabled: true } } : {}),
             metadata: { merchant_id, trigger: 'tier1_signup_pouf' }
           });
-          await stripeClient.invoices.pay(invoice.id);
+          const paidConfirmPoufInv = await stripeClient.invoices.pay(invoice.id);
+          const confirmPoufSplit = extractInvoiceTaxSplit(paidConfirmPoufInv);
           
           await sql`UPDATE "AdminAccessCode" SET used = true, used_by = ${merchant_id}, used_at = NOW(), use_count = use_count + 1 WHERE code = ${merchant.promo_code} AND type = 'pouf'`;
 
           await sql`
-            INSERT INTO "Invoice" (id, merchant_id, stripe_invoice_id, amount_cents, currency, status, period_start, period_end, paid_at, created_at, revenue_type)
-            VALUES (gen_random_uuid()::text, ${merchant_id}, ${invoice.id}, ${priceObj.unit_amount}, ${priceObj.currency}, 'paid', NOW(), NOW(), NOW(), NOW(), 'pouf')
+            INSERT INTO "Invoice" (id, merchant_id, stripe_invoice_id, amount_cents, subtotal_cents, tax_cents, total_paid_cents, currency, status, period_start, period_end, paid_at, created_at, revenue_type)
+            VALUES (
+              gen_random_uuid()::text,
+              ${merchant_id},
+              ${invoice.id},
+              ${confirmPoufSplit.subtotalCents || priceObj.unit_amount},
+              ${confirmPoufSplit.subtotalCents || priceObj.unit_amount},
+              ${confirmPoufSplit.taxCents},
+              ${confirmPoufSplit.totalPaidCents || priceObj.unit_amount},
+              ${priceObj.currency},
+              'paid',
+              NOW(), NOW(), NOW(), NOW(), 'pouf'
+            )
           `;
 
           await sql`
@@ -9456,11 +9508,13 @@ Working this way is harder and more expensive. The actives still have to earn th
           `;
         } else {
           // Create subscription — charges immediately for first month/year
+          const canAutoTaxConfirmSub = await ensureStripeCustomerTaxAddress(stripeClient, sql, merchant_id, merchant.stripe_customer_id);
           const subscription = await stripeClient.subscriptions.create({
             customer: merchant.stripe_customer_id,
             items: [{ price: priceId }],
             default_payment_method: payment_method_id,
             payment_behavior: 'error_if_incomplete',
+            ...(canAutoTaxConfirmSub ? { automatic_tax: { enabled: true } } : {}),
             metadata: { merchant_id, trigger: 'tier1_signup' }
           });
           if (subscription.status && !['active', 'trialing'].includes(subscription.status)) {
@@ -9549,7 +9603,11 @@ Working this way is harder and more expensive. The actives still have to earn th
             price_data: {
               currency: priceObj.currency,
               unit_amount: priceObj.unit_amount,
-              product_data: { name: 'Lifetime Access - ' + tierLabel }
+              product_data: {
+                name: 'Lifetime Access - ' + tierLabel,
+                ...(isStripeAutoTaxEnabled() ? { tax_code: SAAS_TAX_CODE } : {})
+              },
+              ...(isStripeAutoTaxEnabled() ? { tax_behavior: 'exclusive' } : {})
             },
             quantity: 1
           }];
@@ -9583,6 +9641,7 @@ Working this way is harder and more expensive. The actives still have to earn th
         payment_method_types: ['card'],
         line_items: sessionLineItems,
         mode: checkoutMode,
+        ...stripeAutoTaxCheckoutOptions({ hasCustomer: Boolean(customerId) }),
         success_url: `${origin}/signup.html?payment=success&merchant_id=${merchantId}&session_id={CHECKOUT_SESSION_ID}`,
         cancel_url: `${origin}/signup.html?payment=cancelled&merchant_id=${merchantId}`,
         metadata: { merchant_id: merchantId, billing_cycle: isPouf ? 'lifetime' : billingCycle }
@@ -9700,13 +9759,17 @@ Working this way is harder and more expensive. The actives still have to earn th
       `.catch(() => {});
 
       if (confirmedBillingCycle === 'lifetime') {
+        const checkoutPoufSplit = extractInvoiceTaxSplit(session);
         await sql`
-          INSERT INTO "Invoice" (id, merchant_id, stripe_invoice_id, amount_cents, currency, status, period_start, period_end, paid_at, created_at, revenue_type)
+          INSERT INTO "Invoice" (id, merchant_id, stripe_invoice_id, amount_cents, subtotal_cents, tax_cents, total_paid_cents, currency, status, period_start, period_end, paid_at, created_at, revenue_type)
           VALUES (
             gen_random_uuid()::text,
             ${merchant_id},
             COALESCE(${session.invoice}, ${session.id}),
-            ${session.amount_total ?? 0},
+            ${checkoutPoufSplit.subtotalCents},
+            ${checkoutPoufSplit.subtotalCents},
+            ${checkoutPoufSplit.taxCents},
+            ${checkoutPoufSplit.totalPaidCents},
             ${session.currency || 'usd'},
             'paid',
             NOW(),
@@ -9715,7 +9778,14 @@ Working this way is harder and more expensive. The actives still have to earn th
             NOW(),
             'pouf'
           )
-          ON CONFLICT (stripe_invoice_id) DO UPDATE SET status = 'paid', paid_at = NOW(), revenue_type = 'pouf'
+          ON CONFLICT (stripe_invoice_id) DO UPDATE SET
+            amount_cents = EXCLUDED.amount_cents,
+            subtotal_cents = EXCLUDED.subtotal_cents,
+            tax_cents = EXCLUDED.tax_cents,
+            total_paid_cents = EXCLUDED.total_paid_cents,
+            status = 'paid',
+            paid_at = NOW(),
+            revenue_type = 'pouf'
         `;
       }
 
@@ -10221,6 +10291,7 @@ Working this way is harder and more expensive. The actives still have to earn th
           payment_method_types: ['card'],
           line_items: [{ price: reactivatePriceId, quantity: 1 }],
           mode: 'subscription',
+          ...stripeAutoTaxCheckoutOptions({ hasCustomer: Boolean(merchant.stripe_customer_id) }),
           success_url: `${origin}/dashboard.html?reactivated=true&merchant_id=${merchantId}&session_id={CHECKOUT_SESSION_ID}`,
           cancel_url: `${origin}/dashboard.html?tab=billing`,
           metadata: {
@@ -10238,12 +10309,14 @@ Working this way is harder and more expensive. The actives still have to earn th
       // ── Has payment method — create subscription directly ──────────
       try {
         const defaultPm = typeof hasPaymentMethod === 'string' ? hasPaymentMethod : hasPaymentMethod?.id;
+        const canAutoTaxReactivate = await ensureStripeCustomerTaxAddress(stripeClient, sql, merchantId, merchant.stripe_customer_id);
         const subscription = await stripeClient.subscriptions.create(
           {
             customer: merchant.stripe_customer_id,
             items: [{ price: reactivatePriceId }],
             ...(defaultPm ? { default_payment_method: defaultPm } : {}),
             payment_behavior: 'error_if_incomplete',
+            ...(canAutoTaxReactivate ? { automatic_tax: { enabled: true } } : {}),
             metadata: { merchant_id: merchantId, trigger: 'reactivation', tier: merchant.subscription_tier, billing_cycle: merchant.billing_cycle || 'monthly' }
           },
           { idempotencyKey: `reactivate-${merchantId}-${Math.floor(Date.now() / 30000)}` }
@@ -10341,6 +10414,7 @@ Working this way is harder and more expensive. The actives still have to earn th
           payment_method_types: ['card'],
           mode: 'subscription',
           line_items: [{ price: priceId, quantity: 1 }],
+          ...stripeAutoTaxCheckoutOptions({ hasCustomer: Boolean(stripeCustomerId) }),
           success_url: `${origin}/dashboard.html?tab=billing&sponsor_success=true&session_id={CHECKOUT_SESSION_ID}`,
           cancel_url: `${origin}/dashboard.html?tab=billing`,
           metadata: {
@@ -10694,7 +10768,11 @@ Working this way is harder and more expensive. The actives still have to earn th
             price_data: {
               currency: priceObj.currency,
               unit_amount: priceObj.unit_amount,
-              product_data: { name: 'Lifetime Access - Scale' }
+              product_data: {
+                name: 'Lifetime Access - Scale',
+                ...(isStripeAutoTaxEnabled() ? { tax_code: SAAS_TAX_CODE } : {})
+              },
+              ...(isStripeAutoTaxEnabled() ? { tax_behavior: 'exclusive' } : {})
             },
             quantity: 1
           }];
@@ -10705,6 +10783,7 @@ Working this way is harder and more expensive. The actives still have to earn th
           payment_method_types: ['card'],
           line_items: lineItems,
           mode: mode,
+          ...stripeAutoTaxCheckoutOptions({ hasCustomer: Boolean(merchant.stripe_customer_id) }),
           success_url: `${origin}/dashboard.html?tab=billing&upgrade_success=true&session_id={CHECKOUT_SESSION_ID}`,
           cancel_url: `${origin}/dashboard.html?tab=billing&upgrade_cancelled=true`,
           metadata: {
@@ -10742,12 +10821,14 @@ Working this way is harder and more expensive. The actives still have to earn th
 
           let subscription;
           try {
+            const canAutoTaxUpgrade = await ensureStripeCustomerTaxAddress(stripeClient, sql, merchantId, merchant.stripe_customer_id);
             subscription = await stripeClient.subscriptions.create(
               {
                 customer: merchant.stripe_customer_id,
                 items: [{ price: targetPriceId }],
                 default_payment_method: merchant.stripe_payment_method_id,
                 payment_behavior: 'error_if_incomplete',
+                ...(canAutoTaxUpgrade ? { automatic_tax: { enabled: true } } : {}),
                 metadata: { merchant_id: merchantId, trigger: 'manual_upgrade', from_tier: currentTier, to_tier: target_tier, billing_cycle: requestedCycle },
               },
               { idempotencyKey: `manual-upg-${merchantId}-${target_tier}-${requestedCycle}-${Math.floor(Date.now() / 30000)}` }
@@ -12141,10 +12222,10 @@ Working this way is harder and more expensive. The actives still have to earn th
         let rpComm = 0; let rpRet = 0; const rpMb = [];
         for (const ra of rpAttrs) {
           const rpInvs = await sql`
-            SELECT amount_cents FROM "Invoice"
+            SELECT COALESCE(subtotal_cents, amount_cents)::int AS amount_cents FROM "Invoice"
             WHERE merchant_id = ${ra.merchant_id}
               AND paid_at >= ${rpStart} AND paid_at <= ${rpEnd}
-              AND amount_cents > 0 AND status = 'paid'
+              AND COALESCE(subtotal_cents, amount_cents) > 0 AND status = 'paid'
           `;
           const rpInvTotal = rpInvs.reduce((s, i) => s + i.amount_cents, 0);
           const rpMerchComm = Math.round(rpInvTotal * parseFloat(rc.commission_rate));

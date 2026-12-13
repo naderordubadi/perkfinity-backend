@@ -105,6 +105,7 @@ model Merchant {
   users             MerchantUser[]
   qr_codes          QrCode[]
   subscriptions     Subscription[]
+  invoices          Invoice[]
   events            Event[]
   audit_logs        AuditLog[]
   outbound_clicks   MerchantOutboundClick[]
@@ -254,6 +255,26 @@ model Subscription {
   status                   String    @default("inactive")
   current_period_end       DateTime?
   created_at               DateTime  @default(now())
+
+  @@schema("public")
+}
+
+model Invoice {
+  id                String    @id @default(dbgenerated("gen_random_uuid()::text"))
+  merchant_id       String
+  merchant          Merchant  @relation(fields: [merchant_id], references: [id])
+  stripe_invoice_id String?   @unique
+  amount_cents      Int
+  subtotal_cents    Int?
+  tax_cents         Int       @default(0)
+  total_paid_cents  Int?
+  currency          String    @default("usd")
+  status            String    @default("pending")
+  period_start      DateTime?
+  period_end        DateTime?
+  paid_at           DateTime?
+  created_at        DateTime  @default(now())
+  revenue_type      String?
 
   @@schema("public")
 }
