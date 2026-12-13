@@ -24,7 +24,7 @@ const BLOCKED_OR_PARKED_RE = /\b(access denied|just a moment|checking your brows
 
 const BANNED_OUTPUT_RE = /\b(cloudflare|access denied|403 forbidden|404 not found|just a moment|captcha|enable javascript|domain is for sale|coming soon|under construction|lorem ipsum|example\.com)\b/i;
 
-const SUBPAGE_INTENT_RE = /\b(service|services|treatment|treatments|cosmetic|menu|menus|procedure|procedures|specialt|product|products|pricing|about|care|aesthetic|laser|dental|facial|package)\b/i;
+const SUBPAGE_INTENT_RE = /\b(service|services|treatment|treatments|cosmetic|menu|menus|order|food|catering|kitchen|pizza|cuisine|procedure|procedures|specialt|specialties|product|products|pricing|about|care|aesthetic|laser|dental|facial|package)\b/i;
 const SUBPAGE_SKIP_RE = /\.(pdf|jpg|jpeg|png|gif|webp|svg|mp4|zip)(\?|#|$)|\/(login|signin|sign-in|cart|checkout|account|privacy|terms|cookie|wp-admin|wp-login|tel:|mailto:)/i;
 
 function isPrivateHost(hostname) {
@@ -244,9 +244,9 @@ async function extractSeoWithGemini({ merchant, urls, fallbackText = '', apiKey,
     urlListBlock,
     fallbackBlock,
     `Strictly output ONLY a raw JSON object (no markdown fences, no commentary) with these exact keys:`,
-    `1. "niche_headline": concise 4-8 word consumer search specialty label naming their actual top offerings (example: "Botox, Fillers, Laser Skincare & Dermatology" or "Brake Repair, Tires & Auto Maintenance"). Do NOT include the business name, city, or prices/discounts.`,
-    `2. "seo_summary": 1-2 factual sentences, max 235 characters total, where the FIRST sentence is <= 105 characters and explicitly names their top 3-5 core services/products from the site (if multi-location, focus on "${locationContext}"). No hype ("Welcome to", "Premier", "Call today"), no invented discounts or claims.`,
-    `3. "services": array of 6-10 concrete real-world search terms/services/products explicitly stated on the website (2-4 words each, e.g. "Botox & Dysport", "dermal fillers", "Invisalign", "brake repair").`,
+    `1. "niche_headline": concise 4-8 word consumer search specialty label that leads with the broad high-volume local offering most people search (e.g., "Pizza", "Auto Repair", "Med Spa", "Dentist") paired with any differentiating cuisine, dietary, or specialty modifiers explicitly stated on the website (e.g., "Pizza, Halal & Persian Food & Cafe" or "Auto Repair, Brakes & European Car Service"). Do NOT include the business name, city, or prices/discounts.`,
+    `2. "seo_summary": 1-2 factual sentences, max 235 characters total, where the FIRST sentence is <= 105 characters and explicitly names both their broad core category/offerings and their key specialties from the site (if multi-location, focus on "${locationContext}"). No hype ("Welcome to", "Premier", "Call today"), no invented discounts or claims.`,
+    `3. "services": array of 8-10 concrete grounded search terms from the site combining: (a) 3-4 broad high-volume generic terms locals type or ask AI for (e.g., "pizza", "pizza restaurant", "cafe", "lunch specials", "brake repair") AND (b) 4-6 specific niche/specialty terms explicitly stated on the site (e.g., "Persian pizza", "halal sandwiches", "synthetic oil change", "Botox & Dysport"). Never invent offerings not present on the site.`,
     `4. "confidence": "high" | "medium" | "low". Set "low" if the website is blocked, parked, under construction, returns an error, or cannot be read.`
   ].join('\n');
 
