@@ -176,7 +176,7 @@ function validateEnrichmentResult(parsed, merchant = {}) {
     return { ok: false, reason: 'low_confidence' };
   }
 
-  let nicheHeadline = sanitizeOutputText(parsed.niche_headline, 72);
+  let nicheHeadline = sanitizeOutputText(parsed.niche_headline, 64);
   let seoSummary = sanitizeOutputText(parsed.seo_summary, 260);
   const rawServices = Array.isArray(parsed.services) ? parsed.services : [];
 

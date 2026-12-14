@@ -105,7 +105,7 @@ function requestJson(baseUrl, method, urlPath, { headers = {}, body } = {}) {
   assert.strictEqual(validRes.services.length, 4); // case-insensitive dedup
   console.log('  ✓ UNIT 2: Quality gate & city-leak stripping passed');
 
-  // ── UNIT 3: _seo-keywords.js Enrichment vs Un-Enriched Fallback ───────────
+  // ── UNIT 3: _seo-keywords.js Enrichment vs Un-Enriched Fallback (Option A 4-Layer) ──
   const enrichedSeo = classifyMerchantSEO({
     business_name: 'Test Aesthetic Spa',
     city: 'Mission Viejo',
@@ -118,9 +118,28 @@ function requestJson(baseUrl, method, urlPath, { headers = {}, body } = {}) {
     seo_summary: 'Personalized aesthetics specializing in Botox, RF microneedling, and IV hydration.',
     seo_keywords: ['Botox & Dysport', 'RF microneedling', 'IV hydration therapy']
   });
-  assert(enrichedSeo.pageTitle.includes('Botox, Microneedling & IV Hydration'));
+  assert(enrichedSeo.pageTitle.length <= 68, `Expected <=68 chars, got ${enrichedSeo.pageTitle.length}`);
+  assert(enrichedSeo.pageTitle.startsWith('Botox'), `Expected Service-First title, got: ${enrichedSeo.pageTitle}`);
+  assert(enrichedSeo.h1Subtitle.includes('Botox, Microneedling & IV Hydration'));
   assert(enrichedSeo.metaDescription.includes('Personalized aesthetics specializing in Botox, RF microneedling'));
   assert.strictEqual(enrichedSeo.dynamicTerms[0], 'Botox & Dysport');
+  assert(Array.isArray(enrichedSeo.cleanEntityTopics) && enrichedSeo.cleanEntityTopics.includes('Botox & Dysport'));
+  assert(!enrichedSeo.cleanEntityTopics.some(t => /\bvouchers?\b/i.test(t)), 'cleanEntityTopics must not include synthetic vouchers noise');
+
+  const hvacSeo = classifyMerchantSEO({
+    business_name: 'Coastline Comfort Systems',
+    city: 'Mission Viejo',
+    state: 'CA',
+    postal_code: '92692',
+    welcome_offer_text: 'Free Estimate at Your Location!',
+    promo_description: 'Residential and commercial HVAC services.',
+    business_category: 'Home, Auto & Trade',
+    seo_niche_headline: 'Heating and Air Conditioning, HVAC Repair, Installation & Maintenance',
+    seo_keywords: ['heating and air conditioning', 'HVAC contractor', 'HVAC repair', 'AC repair & maintenance']
+  });
+  assert.strictEqual(hvacSeo.schemaType, 'HVACBusiness');
+  assert(hvacSeo.pageTitle.length <= 68, `Expected HVAC <=68 chars, got ${hvacSeo.pageTitle.length}`);
+  assert(hvacSeo.pageTitle.includes('HVAC') && hvacSeo.pageTitle.includes('Mission Viejo'));
 
   const fallbackSeo = classifyMerchantSEO({
     business_name: 'Plain Hair Studio',
@@ -132,8 +151,10 @@ function requestJson(baseUrl, method, urlPath, { headers = {}, body } = {}) {
     business_category: 'Hair & Barber Shops'
   });
   assert.strictEqual(fallbackSeo.nicheId, 'hair_barber');
-  assert(fallbackSeo.pageTitle.includes('Hair Salon & Barbershop'));
-  console.log('  ✓ UNIT 3: _seo-keywords.js enrichment override & zero-regression fallback passed');
+  assert(fallbackSeo.pageTitle.length <= 68);
+  assert(fallbackSeo.pageTitle.includes('Hair Salon Deals in Irvine'));
+  assert(fallbackSeo.h1Subtitle.includes('Hair Salon & Barbershop'));
+  console.log('  ✓ UNIT 3: _seo-keywords.js Option A 4-layer enrichment & fallback passed');
 
   // ── UNIT 4: Portal Search JS Syntax Checks ───────────────────────────────
   for (const file of ['Website-Perkfinity/localperks-view.html', 'Website-Perkfinity/codes-view.html']) {
@@ -245,9 +266,11 @@ function requestJson(baseUrl, method, urlPath, { headers = {}, body } = {}) {
       .replace(/<head[\s\S]*?<\/head>/gi, '')
       .replace(/&amp;/g, '&');
     const decodedTitle = (storeHtml.match(/<title>([^<]+)<\/title>/)?.[1] || '').replace(/&amp;/g, '&');
-    assert(decodedTitle.includes(pubMerchant.seo_niche_headline), 'Store <title> must include enriched niche headline');
+    assert(decodedTitle.length > 10 && decodedTitle.length <= 68, `Expected concise <=68 char <title>, got ${decodedTitle.length}`);
+    assert(!/<meta\s+name="keywords"/i.test(storeHtml), 'Store page must not emit <meta name="keywords">');
+    assert(visHtmlDecoded.includes(pubMerchant.seo_niche_headline), 'Visible <h1>/DOM must include enriched niche headline');
     assert(visHtmlDecoded.toLowerCase().includes(pubMerchant.seo_keywords[0].toLowerCase()), 'Visible HTML must include extracted primary service');
-    console.log('  ✓ E2E-4: Public API projection & SSR store-page HTML confirmed enriched live SEO');
+    console.log('  ✓ E2E-4: Public API projection & SSR store-page HTML confirmed enriched 4-layer live SEO');
 
   } finally {
     for (const id of createdMerchantIds) {
