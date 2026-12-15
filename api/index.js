@@ -12247,20 +12247,40 @@ Working this way is harder and more expensive. The actives still have to earn th
         if (m && method === 'PATCH') {
           if (!verifyAdminAuth(req)) return send(res, 401, { success: false, error: 'Unauthorized' });
           const ucData = req.body || {};
+          const ucFullName = typeof ucData.full_name === 'string' ? ucData.full_name.trim() : null;
+          const ucLegalName = ucData.legal_name != null ? String(ucData.legal_name).trim() : null;
+          let ucCleanEmail = null;
+          if (ucData.email !== undefined && ucData.email !== null && String(ucData.email).trim() !== '') {
+            ucCleanEmail = String(ucData.email).toLowerCase().trim();
+            if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ucCleanEmail)) {
+              return send(res, 400, { success: false, error: 'Please enter a valid email address.' });
+            }
+            const [ucDup] = await sql`
+              SELECT id FROM "Contractor"
+              WHERE LOWER(email) = ${ucCleanEmail} AND id != ${m[1]}
+              LIMIT 1
+            `;
+            if (ucDup) {
+              return send(res, 409, { success: false, error: 'Another contractor is already using that email address.' });
+            }
+          }
+          const ucPhone = ucData.phone != null ? String(ucData.phone).trim() : null;
+          const ucAddress = ucData.address != null ? String(ucData.address).trim() : null;
+          const ucNotes = ucData.notes != null ? String(ucData.notes).trim() : null;
           const ucValidEntityTypes = ['individual', 'sole_proprietor', 'llc_single', 'llc_partnership', 's_corporation', 'c_corporation', 'other'];
           const ucEntityType = ucData.entity_type && ucValidEntityTypes.includes(ucData.entity_type) ? ucData.entity_type : (ucData.entity_type === null ? null : undefined);
           const [ucUpdated] = await sql`
             UPDATE "Contractor"
-            SET full_name      = COALESCE(${ucData.full_name || null}, full_name),
-                legal_name     = COALESCE(${ucData.legal_name != null ? ucData.legal_name : null}, legal_name),
-                email          = COALESCE(${ucData.email ? ucData.email.toLowerCase().trim() : null}, email),
-                phone          = COALESCE(${ucData.phone != null ? ucData.phone : null}, phone),
-                address        = COALESCE(${ucData.address != null ? ucData.address : null}, address),
+            SET full_name      = COALESCE(${ucFullName || null}, full_name),
+                legal_name     = COALESCE(${ucLegalName}, legal_name),
+                email          = COALESCE(${ucCleanEmail}, email),
+                phone          = COALESCE(${ucPhone}, phone),
+                address        = COALESCE(${ucAddress}, address),
                 status         = COALESCE(${ucData.status || null}, status),
                 ica_status     = COALESCE(${ucData.ica_status || null}, ica_status),
                 stripe_onboarding_status = COALESCE(${ucData.stripe_onboarding_status || null}, stripe_onboarding_status),
                 payment_method = COALESCE(${ucData.payment_method || null}, payment_method),
-                notes          = COALESCE(${ucData.notes != null ? ucData.notes : null}, notes),
+                notes          = COALESCE(${ucNotes}, notes),
                 entity_type    = COALESCE(${ucEntityType !== undefined ? ucEntityType : null}, entity_type),
                 updated_at     = NOW()
             WHERE id = ${m[1]}
