@@ -81,7 +81,15 @@ async function main() {
     CREATE INDEX IF NOT EXISTS "ContractorAmendment_contractor_id_idx"
       ON "ContractorAmendment" ("contractor_id");
   `;
-  console.log('   ✅ "ContractorAmendment" table & indexes ready.');
+  await sql`
+    ALTER TABLE "ContractorAmendment"
+      ADD COLUMN IF NOT EXISTS "territory_action" TEXT NOT NULL DEFAULT 'unchanged',
+      ADD COLUMN IF NOT EXISTS "prev_territory_label" TEXT,
+      ADD COLUMN IF NOT EXISTS "prev_territory_zips" TEXT[] NOT NULL DEFAULT '{}',
+      ADD COLUMN IF NOT EXISTS "new_territory_label" TEXT,
+      ADD COLUMN IF NOT EXISTS "new_territory_zips" TEXT[] NOT NULL DEFAULT '{}';
+  `;
+  console.log('   ✅ "ContractorAmendment" table, columns & indexes ready.');
 
   console.log('3️⃣ Backfilling immutable ICA snapshots for existing signed contractors...');
   const signedContractors = await sql`
@@ -175,8 +183,8 @@ async function main() {
     ORDER BY ordinal_position;
   `;
   console.table(amendmentCols);
-  if (amendmentCols.length !== 26) {
-    throw new Error(`Expected 26 columns on "ContractorAmendment", found ${amendmentCols.length}`);
+  if (amendmentCols.length !== 31) {
+    throw new Error(`Expected 31 columns on "ContractorAmendment", found ${amendmentCols.length}`);
   }
 
   console.log('5️⃣ Executing Probe SELECTs & Reviewing Frozen Snapshots...');

@@ -460,7 +460,8 @@ function generateAmendmentPdf(p) {
 
     pBody(`This Amendment No. ${amendNum} ("Amendment") is made effective as of ${fmtDate(effDate)} ("Amendment Effective Date"), pursuant to Section 15.2 of the Independent Contractor Agreement dated ${fmtDate(p.originalAgreementDate || effDate)} ("Original Agreement"), by and between Safe Box Financial Technologies and Education LLC d/b/a Perkfinity ("Company") and ${p.contractorName}${p.contractorEmail ? ' (' + p.contractorEmail + ')' : ''} ("Contractor").`);
 
-    h2('1. Amended Compensation Terms');
+    let secNum = 1;
+    h2(`${secNum++}. Amended Compensation Terms`);
     pBody('The Parties hereby agree to modify Section 6 (Compensation) of the Original Agreement as follows:');
 
     const tableTop = doc.y + 2;
@@ -499,18 +500,43 @@ function generateAmendmentPdf(p) {
     doc.x = 64;
     doc.y = rowY + 12;
 
-    h2('2. Effective Scope & Attributed Merchants');
-    const scopeText = p.applyToExistingMerchants
-      ? 'Upon full execution by both Parties, the Amended Terms apply to all newly onboarded Merchants AND update the active commission duration end date for previously attributed active Merchants whose commission period has started.'
-      : 'Upon full execution by both Parties, the Amended Terms apply prospectively to newly onboarded Merchants and future commission accruals; previously attributed Merchants retain their existing commission schedule.';
-    pBody(scopeText);
+    const terrAction = p.territoryAction || 'unchanged';
+    if (terrAction === 'revoke_to_open' || terrAction === 'reassign') {
+      h2(`${secNum++}. Amended Territory & Quota Terms`);
+      const prevZipsStr = Array.isArray(p.prevTerritoryZips) && p.prevTerritoryZips.length > 0
+        ? p.prevTerritoryZips.join(', ')
+        : null;
+      const priorTerrDesc = p.prevTerritoryLabel
+        ? `${p.prevTerritoryLabel}${prevZipsStr ? ' (ZIPs: ' + prevZipsStr + ')' : ''}`
+        : (prevZipsStr ? `ZIPs: ${prevZipsStr}` : 'Open Territory (Non-Exclusive)');
+
+      if (terrAction === 'revoke_to_open') {
+        pBody(`Prior Territory: ${priorTerrDesc}.`);
+        pBody('Amended Territory & Quota: Effective upon execution of this Amendment, Sections 4 and 5 of the Original Agreement are hereby amended to convert Contractor\'s assignment to an Open Territory (Non-Exclusive) basis. Any prior exclusive ZIP code assignment is revoked, Contractor holds no exclusive geographical claim over any ZIP code, and all minimum Merchant onboarding quota requirements (Section 5) are removed. Merchant attribution continues strictly by referral code.');
+      } else {
+        const newZipsStr = Array.isArray(p.newTerritoryZips) && p.newTerritoryZips.length > 0
+          ? p.newTerritoryZips.join(', ')
+          : '';
+        pBody(`Prior Territory: ${priorTerrDesc}.`);
+        pBody(`Amended Territory: Effective upon execution of this Amendment, Section 4 (Territory) of the Original Agreement is amended to assign Contractor the exclusive territory "${p.newTerritoryLabel || 'Assigned Territory'}"${newZipsStr ? ' covering ZIP codes: ' + newZipsStr : ''}, subject to the Quota provisions in Section 5.`);
+      }
+    }
+
+    h2(`${secNum++}. Effective Scope & Attributed Merchants`);
+    const durationScope = p.applyToExistingMerchants
+      ? 'Upon full execution by both Parties, the Amended Commission Duration applies to all newly attributed Merchants, trial/unbilled Merchants, and updates the total Commission Period (measured from Month 1 of each Merchant\'s first paid invoice) for previously attributed active Merchants.'
+      : 'Upon full execution by both Parties, the Amended Commission Duration applies prospectively to trial/unbilled Merchants and newly attributed Merchants upon their first paid invoice; Merchants that have already commenced paid billing remain governed by the prior Commission Period.';
+    const bonusScope = Number(p.newSignupBonusAmount) > 0
+      ? ' Any Fast-Start Sign-Up Bonus applies strictly to newly onboarded or unbilled/trial attributed Merchants upon their first successful paid transaction, and does not apply retroactively to Merchants whose paid billing commenced prior to this Amendment.'
+      : '';
+    pBody(durationScope + bonusScope);
 
     if (p.notes && String(p.notes).trim()) {
-      h2('3. Additional Terms & Notes');
+      h2(`${secNum++}. Additional Terms & Notes`);
       pBody(String(p.notes).trim());
     }
 
-    h2(p.notes && String(p.notes).trim() ? '4. Ratification & Integration' : '3. Ratification & Integration');
+    h2(`${secNum++}. Ratification & Integration`);
     pBody(`Except as expressly modified by this Amendment No. ${amendNum}, all other terms, covenants, territory provisions, confidentiality obligations, and independent contractor provisions of the Original Agreement (and any prior executed amendments) remain unchanged and in full force and effect.`);
 
     if (doc.y > 575) doc.addPage();

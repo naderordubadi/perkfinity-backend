@@ -7059,6 +7059,11 @@ Working this way is harder and more expensive. The actives still have to earn th
         newRetainerAmount: (Number(am.new_retainer_cents) || 0) / 100,
         newSignupBonusAmount: (Number(am.new_signup_bonus_cents) || 0) / 100,
         applyToExistingMerchants: Boolean(am.apply_to_existing_merchants),
+        territoryAction: am.territory_action || 'unchanged',
+        prevTerritoryLabel: am.prev_territory_label || null,
+        prevTerritoryZips: Array.isArray(am.prev_territory_zips) ? am.prev_territory_zips : [],
+        newTerritoryLabel: am.new_territory_label || null,
+        newTerritoryZips: Array.isArray(am.new_territory_zips) ? am.new_territory_zips : [],
         notes: am.notes,
         adminSignatory: am.admin_signatory,
         adminSignedAt: am.admin_signed_at,
@@ -7069,6 +7074,16 @@ Working this way is harder and more expensive. The actives still have to earn th
         voidedAt: am.voided_at,
         voidReason: am.void_reason
       };
+    }
+
+    function fmtAmendTerritoryLine(am) {
+      if (!am || !am.territory_action || am.territory_action === 'unchanged') return '';
+      if (am.territory_action === 'revoke_to_open') {
+        const prevZips = Array.isArray(am.prev_territory_zips) && am.prev_territory_zips.length ? ` (${am.prev_territory_zips.join(', ')})` : '';
+        return `<li><strong>Territory &amp; Quota:</strong> ${am.prev_territory_label || 'Exclusive Territory'}${prevZips} &rarr; <strong>Open Territory (Non-Exclusive, No Quota)</strong></li>`;
+      }
+      const newZips = Array.isArray(am.new_territory_zips) && am.new_territory_zips.length ? ` (${am.new_territory_zips.join(', ')})` : '';
+      return `<li><strong>Territory &amp; Quota:</strong> Reassigned to <strong>${am.new_territory_label || 'Assigned Territory'}${newZips}</strong></li>`;
     }
 
     function fmtAmendMoney(cents) {
@@ -7413,6 +7428,50 @@ Working this way is harder and more expensive. The actives still have to earn th
               WHERE contractor_id = ${repId} AND commission_start_date IS NOT NULL
             `;
           }
+        } else if (signedAm.prev_duration_months !== null && signedAm.prev_duration_months !== undefined) {
+          // Freeze already-paying attributed merchants at their prior duration so future payout runs do not extend them
+          await sql`
+            UPDATE "ContractorMerchantAttribution"
+            SET commission_end_date = commission_start_date + make_interval(months => ${Number(signedAm.prev_duration_months)}),
+                updated_at          = NOW()
+            WHERE contractor_id = ${repId}
+              AND commission_start_date IS NOT NULL
+              AND commission_end_date IS NULL
+          `;
+        }
+
+        if (Number(signedAm.new_signup_bonus_cents) > 0) {
+          // Safeguard: already-paying merchants must never retroactively trigger Fast-Start signup bonus;
+          // trial/unbilled merchants (commission_start_date IS NULL) stay false and earn the bonus on first payment.
+          await sql`
+            UPDATE "ContractorMerchantAttribution"
+            SET signup_bonus_paid = true,
+                updated_at        = NOW()
+            WHERE contractor_id = ${repId}
+              AND commission_start_date IS NOT NULL
+              AND COALESCE(signup_bonus_paid, false) = false
+          `;
+        }
+
+        if (signedAm.territory_action === 'revoke_to_open') {
+          await sql`UPDATE "ContractorTerritory" SET status = 'revoked', updated_at = NOW() WHERE contractor_id = ${repId} AND status = 'active'`;
+          await sql`DELETE FROM "ContractorQuotaPeriod" WHERE contractor_id = ${repId}`;
+        } else if (signedAm.territory_action === 'reassign' && signedAm.new_territory_label && Array.isArray(signedAm.new_territory_zips) && signedAm.new_territory_zips.length > 0) {
+          await sql`UPDATE "ContractorTerritory" SET status = 'revoked', updated_at = NOW() WHERE contractor_id = ${repId} AND status = 'active'`;
+          await sql`
+            INSERT INTO "ContractorTerritory" (id, contractor_id, label, zip_codes, status, assigned_at, updated_at)
+            VALUES (gen_random_uuid()::text, ${repId}, ${signedAm.new_territory_label}, ${signedAm.new_territory_zips}, 'active', NOW(), NOW())
+          `;
+          const newTarget = Math.max(20, signedAm.new_territory_zips.length * 10);
+          const [qExist] = await sql`SELECT id FROM "ContractorQuotaPeriod" WHERE contractor_id = ${repId} LIMIT 1`;
+          if (qExist) {
+            await sql`UPDATE "ContractorQuotaPeriod" SET quota_target = ${newTarget}, updated_at = NOW() WHERE id = ${qExist.id}`;
+          } else {
+            await sql`
+              INSERT INTO "ContractorQuotaPeriod" (id, contractor_id, period_start, period_end, quota_target, status, created_at, updated_at)
+              VALUES (gen_random_uuid()::text, ${repId}, CURRENT_DATE, CURRENT_DATE + INTERVAL '3 months', ${newTarget}, 'active', NOW(), NOW())
+            `;
+          }
         }
 
         try {
@@ -7426,6 +7485,7 @@ Working this way is harder and more expensive. The actives still have to earn th
               <li><strong>Commission Term:</strong> ${fmtAmendDuration(signedAm.prev_duration_months)} &rarr; ${fmtAmendDuration(signedAm.new_duration_months)}</li>
               <li><strong>Monthly Retainer:</strong> ${fmtAmendMoney(signedAm.prev_retainer_cents)} &rarr; ${fmtAmendMoney(signedAm.new_retainer_cents)}</li>
               <li><strong>Sign-Up Bonus:</strong> ${fmtAmendMoney(signedAm.prev_signup_bonus_cents)} &rarr; ${fmtAmendMoney(signedAm.new_signup_bonus_cents)}</li>
+              ${fmtAmendTerritoryLine(signedAm)}
             </ul>
           `;
           await Promise.all([
@@ -13232,6 +13292,35 @@ Working this way is harder and more expensive. The actives still have to earn th
         const applyExisting = Boolean(data.apply_to_existing_merchants);
         const notes = data.notes ? String(data.notes).trim() : null;
 
+        const terrAction = ['unchanged', 'revoke_to_open', 'reassign'].includes(data.territory_action)
+          ? data.territory_action
+          : 'unchanged';
+        const [activeTerr] = await sql`
+          SELECT label, zip_codes FROM "ContractorTerritory"
+          WHERE contractor_id = ${contractorId} AND status = 'active' LIMIT 1
+        `;
+        const prevTerrLabel = activeTerr?.label || null;
+        const prevTerrZips = Array.isArray(activeTerr?.zip_codes) ? activeTerr.zip_codes : [];
+        let newTerrLabel = null;
+        let newTerrZips = [];
+
+        if (terrAction === 'revoke_to_open') {
+          if (!activeTerr) {
+            return send(res, 400, { success: false, error: 'Contractor is already on Open Territory.' });
+          }
+          newTerrLabel = 'Open Territory (Non-Exclusive)';
+          newTerrZips = [];
+        } else if (terrAction === 'reassign') {
+          newTerrLabel = data.new_territory_label ? String(data.new_territory_label).trim() : '';
+          const rawZips = Array.isArray(data.new_territory_zips)
+            ? data.new_territory_zips
+            : String(data.new_territory_zips || '').split(/[\s,]+/);
+          newTerrZips = [...new Set(rawZips.map(z => String(z).trim()).filter(Boolean))];
+          if (!newTerrLabel || newTerrZips.length === 0) {
+            return send(res, 400, { success: false, error: 'Territory label and at least one ZIP code are required to reassign territory.' });
+          }
+        }
+
         const prevRate = ctr.commission_rate != null ? Number(ctr.commission_rate) : 0.25;
         const prevDur = ctr.commission_duration_months !== undefined ? ctr.commission_duration_months : null;
         const prevRet = Number(ctr.retainer_cents) || 0;
@@ -13240,9 +13329,10 @@ Working this way is harder and more expensive. The actives still have to earn th
         const unchanged = Math.abs(prevRate - newRate) < 0.0001 &&
                           (prevDur ?? null) === (newDur ?? null) &&
                           prevRet === newRet &&
-                          prevBonus === newBonus;
+                          prevBonus === newBonus &&
+                          terrAction === 'unchanged';
         if (unchanged && !notes) {
-          return send(res, 400, { success: false, error: 'Please change at least one compensation term (or add written notes) to issue an Amendment.' });
+          return send(res, 400, { success: false, error: 'Please change at least one compensation or territory term (or add written notes) to issue an Amendment.' });
         }
 
         const [numRow] = await sql`
@@ -13259,14 +13349,14 @@ Working this way is harder and more expensive. The actives still have to earn th
             id, contractor_id, amendment_number, status,
             prev_commission_rate, prev_duration_months, prev_retainer_cents, prev_signup_bonus_cents,
             new_commission_rate, new_duration_months, new_retainer_cents, new_signup_bonus_cents,
-            apply_to_existing_merchants, notes,
-            admin_signatory, admin_signed_at, admin_ip, sent_at, created_at, updated_at
+            apply_to_existing_merchants, territory_action, prev_territory_label, prev_territory_zips, new_territory_label, new_territory_zips,
+            notes, admin_signatory, admin_signed_at, admin_ip, sent_at, created_at, updated_at
           ) VALUES (
             ${amendId}, ${contractorId}, ${nextNum}, 'pending_rep',
             ${prevRate}, ${prevDur}, ${prevRet}, ${prevBonus},
             ${newRate}, ${newDur}, ${newRet}, ${newBonus},
-            ${applyExisting}, ${notes},
-            ${adminSignatory}, NOW(), ${adminIp}, NOW(), NOW(), NOW()
+            ${applyExisting}, ${terrAction}, ${prevTerrLabel}, ${prevTerrZips}, ${newTerrLabel}, ${newTerrZips},
+            ${notes}, ${adminSignatory}, NOW(), ${adminIp}, NOW(), NOW(), NOW()
           )
           RETURNING *
         `;
@@ -13283,7 +13373,8 @@ Working this way is harder and more expensive. The actives still have to earn th
               <li><strong>Commission Duration:</strong> ${fmtAmendDuration(prevDur)} &rarr; <strong>${fmtAmendDuration(newDur)}</strong></li>
               <li><strong>Monthly Retainer:</strong> ${fmtAmendMoney(prevRet)} &rarr; <strong>${fmtAmendMoney(newRet)}</strong></li>
               <li><strong>Merchant Sign-Up Bonus:</strong> ${fmtAmendMoney(prevBonus)} &rarr; <strong>${fmtAmendMoney(newBonus)}</strong></li>
-              <li><strong>Scope:</strong> ${applyExisting ? 'Applies to new AND previously attributed active merchants' : 'Applies prospectively to newly onboarded merchants'}</li>
+              ${fmtAmendTerritoryLine(created)}
+              <li><strong>Scope:</strong> ${applyExisting ? 'Applies to new, trial, AND previously attributed active merchants' : 'Applies prospectively to newly onboarded &amp; trial merchants upon first payment'}</li>
             </ul>
             ${notes ? `<p><strong>Notes:</strong> ${notes.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>` : ''}
           `;
@@ -13410,7 +13501,8 @@ Working this way is harder and more expensive. The actives still have to earn th
       if (m && method === 'DELETE') {
         if (!verifyAdminAuth(req)) return send(res, 401, { success: false, error: 'Unauthorized' });
         await sql`UPDATE "ContractorTerritory" SET status = 'revoked', updated_at = NOW() WHERE contractor_id = ${m[1]} AND status = 'active'`;
-        return send(res, 200, { success: true, message: 'Territory revoked.' });
+        await sql`DELETE FROM "ContractorQuotaPeriod" WHERE contractor_id = ${m[1]}`;
+        return send(res, 200, { success: true, message: 'Territory revoked and quota cleared.' });
       }
     }
 

@@ -247,18 +247,36 @@ module.exports = async (req, res) => {
 
         commCents += merchantComm;
 
-        // ── Fast-Start Signup Bonus (Triggers on first paid invoice: core plan or add-on upgrade) ──
+        // ── Fast-Start Signup Bonus (Triggers ONLY on a merchant's first-ever paid invoice) ──
         let merchantSignupBonus = 0;
         let newSignupPaid       = ra.signup_bonus_paid;
         if (!newSignupPaid && rc.signup_bonus_cents > 0 && invs.length > 0) {
-          merchantSignupBonus = parseInt(rc.signup_bonus_cents) || 0;
-          signupBonusCents   += merchantSignupBonus;
-          newSignupPaid       = true;
-          await sql`
-            UPDATE "ContractorMerchantAttribution"
-            SET signup_bonus_paid = true, updated_at = NOW()
-            WHERE id = ${ra.id}
+          const [priorPaid] = await sql`
+            SELECT id FROM "Invoice"
+            WHERE merchant_id = ${ra.merchant_id}
+              AND COALESCE(subtotal_cents, amount_cents) > 0
+              AND status = 'paid'
+              AND paid_at < ${periodStart}
+            LIMIT 1
           `;
+          if (priorPaid) {
+            // Merchant already paid in a prior month before Fast-Start bonus was active; suppress retroactive bonus
+            newSignupPaid = true;
+            await sql`
+              UPDATE "ContractorMerchantAttribution"
+              SET signup_bonus_paid = true, updated_at = NOW()
+              WHERE id = ${ra.id}
+            `;
+          } else {
+            merchantSignupBonus = parseInt(rc.signup_bonus_cents) || 0;
+            signupBonusCents   += merchantSignupBonus;
+            newSignupPaid       = true;
+            await sql`
+              UPDATE "ContractorMerchantAttribution"
+              SET signup_bonus_paid = true, updated_at = NOW()
+              WHERE id = ${ra.id}
+            `;
+          }
         }
 
         // ── Retention bonus ────────────────────────────────────────────────

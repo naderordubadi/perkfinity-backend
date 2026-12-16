@@ -356,6 +356,11 @@ model ContractorAmendment {
   new_retainer_cents          Int       @default(0)
   new_signup_bonus_cents      Int       @default(0)
   apply_to_existing_merchants Boolean   @default(false)
+  territory_action            String    @default("unchanged")
+  prev_territory_label        String?
+  prev_territory_zips         String[]  @default([])
+  new_territory_label         String?
+  new_territory_zips          String[]  @default([])
   notes                       String?
   admin_signatory             String
   admin_signed_at             DateTime  @default(now())
