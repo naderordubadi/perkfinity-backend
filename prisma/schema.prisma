@@ -324,6 +324,9 @@ model Contractor {
   status                    String    @default("pending")
   ica_status                String    @default("not_sent")
   ica_company_signatory     String?
+  ica_signed_at             DateTime?
+  ica_signature_name        String?
+  ica_signed_snapshot       Json?
   dropbox_sign_request_id   String?
   w9_status                 String    @default("not_sent")
   taxbandits_submission_id  String?
@@ -336,6 +339,39 @@ model Contractor {
   created_at                DateTime  @default(now())
   updated_at                DateTime  @updatedAt
 
+  @@schema("public")
+}
+
+model ContractorAmendment {
+  id                          String    @id @default(uuid())
+  contractor_id               String
+  amendment_number            Int
+  status                      String    @default("pending_rep")
+  prev_commission_rate        Decimal?  @db.Decimal(5, 4)
+  prev_duration_months        Int?
+  prev_retainer_cents         Int?
+  prev_signup_bonus_cents     Int?
+  new_commission_rate         Decimal   @db.Decimal(5, 4)
+  new_duration_months         Int?
+  new_retainer_cents          Int       @default(0)
+  new_signup_bonus_cents      Int       @default(0)
+  apply_to_existing_merchants Boolean   @default(false)
+  notes                       String?
+  admin_signatory             String
+  admin_signed_at             DateTime  @default(now())
+  admin_ip                    String?
+  rep_signature_name          String?
+  rep_signed_at               DateTime?
+  rep_ip                      String?
+  rep_user_agent              String?
+  sent_at                     DateTime?
+  voided_at                   DateTime?
+  void_reason                 String?
+  created_at                  DateTime  @default(now())
+  updated_at                  DateTime  @updatedAt
+
+  @@unique([contractor_id, amendment_number])
+  @@index([contractor_id])
   @@schema("public")
 }
 

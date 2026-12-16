@@ -6993,6 +6993,89 @@ Working this way is harder and more expensive. The actives still have to earn th
       } catch (e) { return null; }
     }
 
+    function getClientIp(req) {
+      return req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || null;
+    }
+
+    async function lookupStripeBusinessType(stripeAccountId) {
+      if (!stripeAccountId || !process.env.STRIPE_SECRET_KEY) return null;
+      try {
+        const stripeClient = Stripe(process.env.STRIPE_SECRET_KEY);
+        const stripeAcc = await stripeClient.accounts.retrieve(stripeAccountId);
+        return stripeAcc?.business_type || null;
+      } catch (e) {
+        console.error('[ICA] Stripe business type lookup error:', e.message);
+        return null;
+      }
+    }
+
+    function buildIcaSnapshot(ctr, terr, sigName, stripeBusinessType, signedAt) {
+      const signedIso = (signedAt instanceof Date ? signedAt : new Date(signedAt || Date.now())).toISOString();
+      return {
+        contractorName: ctr.legal_name || ctr.full_name,
+        contractorEmail: ctr.email,
+        entityType: ctr.entity_type || null,
+        stripeBusinessType: stripeBusinessType || null,
+        agreementDate: signedIso,
+        territoryZips: terr && Array.isArray(terr.zip_codes) ? terr.zip_codes : [],
+        commissionRate: ctr.commission_rate != null ? Number(ctr.commission_rate) : 0.25,
+        commissionDurationMonths: ctr.commission_duration_months !== undefined ? ctr.commission_duration_months : null,
+        retainerAmount: (Number(ctr.retainer_cents) || 0) / 100,
+        signupBonusAmount: (Number(ctr.signup_bonus_cents) || 0) / 100,
+        isSigned: true,
+        signatureName: sigName || ctr.full_name,
+        companySignatory: ctr.ica_company_signatory || 'Nader Ordubadi',
+        signedDate: signedIso,
+        snapshotCapturedAt: new Date().toISOString()
+      };
+    }
+
+    function fmtAmendPct(rate) {
+      const n = Number(rate);
+      if (!Number.isFinite(n)) return '25%';
+      return `${n <= 1 ? Math.round(n * 10000) / 100 : n}%`;
+    }
+
+    function fmtAmendDuration(months) {
+      if (months === null || months === undefined || months === '') return 'Ongoing';
+      const m = Number(months);
+      return `${m} Month${m === 1 ? '' : 's'}`;
+    }
+
+    function buildAmendmentPdfInput(am) {
+      return {
+        amendmentNumber: am.amendment_number,
+        status: am.status,
+        contractorName: am.legal_name || am.full_name,
+        contractorEmail: am.email,
+        originalAgreementDate: am.ica_signed_at || am.ctr_created_at,
+        effectiveDate: am.rep_signed_at || am.admin_signed_at,
+        prevCommissionRate: am.prev_commission_rate,
+        prevDurationMonths: am.prev_duration_months,
+        prevRetainerAmount: (Number(am.prev_retainer_cents) || 0) / 100,
+        prevSignupBonusAmount: (Number(am.prev_signup_bonus_cents) || 0) / 100,
+        newCommissionRate: am.new_commission_rate,
+        newDurationMonths: am.new_duration_months,
+        newRetainerAmount: (Number(am.new_retainer_cents) || 0) / 100,
+        newSignupBonusAmount: (Number(am.new_signup_bonus_cents) || 0) / 100,
+        applyToExistingMerchants: Boolean(am.apply_to_existing_merchants),
+        notes: am.notes,
+        adminSignatory: am.admin_signatory,
+        adminSignedAt: am.admin_signed_at,
+        adminIp: am.admin_ip,
+        repSignatureName: am.rep_signature_name,
+        repSignedAt: am.rep_signed_at,
+        repIp: am.rep_ip,
+        voidedAt: am.voided_at,
+        voidReason: am.void_reason
+      };
+    }
+
+    function fmtAmendMoney(cents) {
+      const d = (Number(cents) || 0) / 100;
+      return `$${d.toLocaleString('en-US', { minimumFractionDigits: d % 1 === 0 ? 0 : 2, maximumFractionDigits: 2 })}`;
+    }
+
     // ── POST /api/v1/rep/forgot-password ──────────────────────────
     if (method === 'POST' && url.endsWith('/rep/forgot-password')) {
       const data = req.body || {};
@@ -7113,11 +7196,21 @@ Working this way is harder and more expensive. The actives still have to earn th
       const repId = verifyRepAuth(req);
       if (!repId) return send(res, 401, { success: false, error: 'Unauthorized' });
       const [repProfile] = await sql`
-        SELECT id, full_name, legal_name, email, phone, referral_code, status, ica_status, stripe_onboarding_status, stripe_account_id, entity_type, created_at
+        SELECT id, full_name, legal_name, email, phone, referral_code, status, ica_status,
+               ica_company_signatory, ica_signed_at, ica_signature_name,
+               stripe_onboarding_status, stripe_account_id, entity_type, created_at
         FROM "Contractor" WHERE id = ${repId} LIMIT 1
       `;
       if (!repProfile) return send(res, 404, { success: false, error: 'Not found.' });
-      return send(res, 200, { success: true, data: repProfile });
+      let amendments = [];
+      try {
+        amendments = await sql`
+          SELECT * FROM "ContractorAmendment"
+          WHERE contractor_id = ${repId}
+          ORDER BY amendment_number DESC
+        `;
+      } catch (_) {}
+      return send(res, 200, { success: true, data: { ...repProfile, amendments } });
     }
 
     // ── POST /api/v1/rep/sign-ica ────────────────────────────────
@@ -7125,22 +7218,35 @@ Working this way is harder and more expensive. The actives still have to earn th
       const repId = verifyRepAuth(req);
       if (!repId) return send(res, 401, { success: false, error: 'Unauthorized' });
       const data = req.body || {};
-      if (!data.signatureName) return send(res, 400, { success: false, error: 'Signature name is required' });
-      
-      const [ctr] = await sql`SELECT id, full_name, email, ica_status FROM "Contractor" WHERE id = ${repId} LIMIT 1`;
+      const sigName = String(data.signatureName || '').trim();
+      if (!sigName) return send(res, 400, { success: false, error: 'Signature name is required' });
+
+      const [ctr] = await sql`
+        SELECT c.*, r.commission_rate, r.commission_duration_months, r.retainer_cents, COALESCE(r.signup_bonus_cents, 0)::int AS signup_bonus_cents
+        FROM "Contractor" c
+        LEFT JOIN "ContractorCompensationRule" r ON r.contractor_id = c.id
+        WHERE c.id = ${repId} LIMIT 1
+      `;
       if (!ctr) return send(res, 404, { success: false, error: 'Not found.' });
       if (ctr.ica_status === 'signed') return send(res, 400, { success: false, error: 'ICA already signed.' });
 
-      // Mark ICA signed; auto-activate if still pending or inactive
+      const [terr] = await sql`SELECT zip_codes FROM "ContractorTerritory" WHERE contractor_id = ${ctr.id} AND status = 'active' LIMIT 1`;
+      const stripeBusinessType = await lookupStripeBusinessType(ctr.stripe_account_id);
+      const signedAt = new Date();
+      const snapshot = buildIcaSnapshot(ctr, terr, sigName, stripeBusinessType, signedAt);
+
+      // Freeze Original ICA snapshot + mark signed; auto-activate if still pending or inactive
       await sql`
         UPDATE "Contractor"
-        SET ica_status = 'signed',
-            status     = CASE WHEN status IN ('pending', 'inactive') THEN 'active' ELSE status END,
-            updated_at = NOW()
+        SET ica_status          = 'signed',
+            ica_signed_at       = ${signedAt.toISOString()}::timestamp,
+            ica_signature_name  = ${sigName},
+            ica_signed_snapshot = ${JSON.stringify(snapshot)}::jsonb,
+            status              = CASE WHEN status IN ('pending', 'inactive') THEN 'active' ELSE status END,
+            updated_at          = NOW()
         WHERE id = ${ctr.id}
       `;
       // Auto-start quota period ONLY IF contractor has an assigned active territory
-      const [terr] = await sql`SELECT zip_codes FROM "ContractorTerritory" WHERE contractor_id = ${ctr.id} AND status = 'active' LIMIT 1`;
       if (terr && Array.isArray(terr.zip_codes) && terr.zip_codes.length > 0) {
         const [qExisting] = await sql`SELECT id FROM "ContractorQuotaPeriod" WHERE contractor_id = ${ctr.id} LIMIT 1`;
         if (!qExisting) {
@@ -7187,44 +7293,161 @@ Working this way is harder and more expensive. The actives still have to earn th
         WHERE c.id = ${repId} LIMIT 1
       `;
       if (!ctr) return send(res, 404, { success: false, error: 'Not found.' });
-      
-      const [terr] = await sql`SELECT zip_codes FROM "ContractorTerritory" WHERE contractor_id = ${repId} AND status = 'active' LIMIT 1`;
-
-      let stripeBusinessType = null;
-      if (ctr.stripe_account_id) {
-        try {
-          const stripeKey = process.env.STRIPE_SECRET_KEY || null;
-          if (stripeKey) {
-            const stripeClient = Stripe(stripeKey);
-            const stripeAcc = await stripeClient.accounts.retrieve(ctr.stripe_account_id);
-            stripeBusinessType = stripeAcc.business_type;
-          }
-        } catch (e) {
-          console.error('[ICA] Stripe business type lookup error:', e.message);
-        }
-      }
 
       const { generateICAPdf } = require('./lib/generate-ica.js');
-      const pdfBuffer = await generateICAPdf({
-        contractorName: ctr.legal_name || ctr.full_name,
-        contractorEmail: ctr.email,
-        entityType: ctr.entity_type,
-        stripeBusinessType: stripeBusinessType,
-        agreementDate: ctr.ica_status === 'signed' ? ctr.updated_at : new Date(),
-        territoryZips: terr && terr.zip_codes ? terr.zip_codes : [], 
-        commissionRate: ctr.commission_rate != null ? ctr.commission_rate : 25,
-        commissionDurationMonths: ctr.commission_duration_months !== undefined ? ctr.commission_duration_months : null,
-        retainerAmount: (ctr.retainer_cents || 0) / 100,
-        signupBonusAmount: (ctr.signup_bonus_cents || 0) / 100,
-        isSigned: ctr.ica_status === 'signed',
-        signatureName: ctr.full_name,
-        companySignatory: ctr.ica_company_signatory,
-        signedDate: ctr.updated_at
-      });
+      let pdfInput;
+      if (ctr.ica_status === 'signed' && ctr.ica_signed_snapshot && typeof ctr.ica_signed_snapshot === 'object') {
+        pdfInput = ctr.ica_signed_snapshot;
+      } else {
+        const [terr] = await sql`SELECT zip_codes FROM "ContractorTerritory" WHERE contractor_id = ${repId} AND status = 'active' LIMIT 1`;
+        const stripeBusinessType = await lookupStripeBusinessType(ctr.stripe_account_id);
+        pdfInput = {
+          contractorName: ctr.legal_name || ctr.full_name,
+          contractorEmail: ctr.email,
+          entityType: ctr.entity_type,
+          stripeBusinessType,
+          agreementDate: ctr.ica_status === 'signed' ? (ctr.ica_signed_at || ctr.updated_at) : new Date(),
+          territoryZips: terr && terr.zip_codes ? terr.zip_codes : [],
+          commissionRate: ctr.commission_rate != null ? ctr.commission_rate : 25,
+          commissionDurationMonths: ctr.commission_duration_months !== undefined ? ctr.commission_duration_months : null,
+          retainerAmount: (ctr.retainer_cents || 0) / 100,
+          signupBonusAmount: (ctr.signup_bonus_cents || 0) / 100,
+          isSigned: ctr.ica_status === 'signed',
+          signatureName: ctr.ica_signature_name || ctr.full_name,
+          companySignatory: ctr.ica_company_signatory,
+          signedDate: ctr.ica_signed_at || ctr.updated_at
+        };
+      }
+      const pdfBuffer = await generateICAPdf(pdfInput);
 
       res.setHeader('Content-Type', 'application/pdf');
       res.setHeader('Content-Disposition', 'inline; filename="Independent_Contractor_Agreement.pdf"');
       return res.end(pdfBuffer);
+    }
+
+    // ── GET /api/v1/rep/amendments/:aid/pdf ──────────────────────
+    {
+      const m = url.match(/^\/api\/v1\/rep\/amendments\/([^/]+)\/pdf$/);
+      if (m && method === 'GET') {
+        const repId = verifyRepAuth(req);
+        if (!repId) return send(res, 401, { success: false, error: 'Unauthorized' });
+        const [am] = await sql`
+          SELECT a.*, c.full_name, c.legal_name, c.email, c.ica_signed_at, c.created_at AS ctr_created_at
+          FROM "ContractorAmendment" a
+          JOIN "Contractor" c ON c.id = a.contractor_id
+          WHERE a.id = ${m[1]} AND a.contractor_id = ${repId}
+          LIMIT 1
+        `;
+        if (!am) return send(res, 404, { success: false, error: 'Amendment not found.' });
+
+        const { generateAmendmentPdf } = require('./lib/generate-ica.js');
+        const pdfBuffer = await generateAmendmentPdf(buildAmendmentPdfInput(am));
+
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `inline; filename="ICA_Amendment_${am.amendment_number}.pdf"`);
+        return res.end(pdfBuffer);
+      }
+    }
+
+    // ── POST /api/v1/rep/amendments/:aid/sign ────────────────────
+    {
+      const m = url.match(/^\/api\/v1\/rep\/amendments\/([^/]+)\/sign$/);
+      if (m && method === 'POST') {
+        const repId = verifyRepAuth(req);
+        if (!repId) return send(res, 401, { success: false, error: 'Unauthorized' });
+        const data = req.body || {};
+        const sigName = String(data.signatureName || '').trim();
+        if (!sigName) return send(res, 400, { success: false, error: 'Signature name is required' });
+
+        const [existingAm] = await sql`
+          SELECT a.*, c.full_name, c.email
+          FROM "ContractorAmendment" a
+          JOIN "Contractor" c ON c.id = a.contractor_id
+          WHERE a.id = ${m[1]} AND a.contractor_id = ${repId}
+          LIMIT 1
+        `;
+        if (!existingAm) return send(res, 404, { success: false, error: 'Amendment not found.' });
+        if (existingAm.status === 'signed') return send(res, 400, { success: false, error: 'Amendment is already signed.' });
+        if (existingAm.status === 'voided') return send(res, 400, { success: false, error: 'This amendment was voided and can no longer be signed.' });
+
+        const repIp = getClientIp(req);
+        const repUa = String(req.headers['user-agent'] || '').slice(0, 500) || null;
+
+        const [signedAm] = await sql`
+          UPDATE "ContractorAmendment"
+          SET status             = 'signed',
+              rep_signature_name = ${sigName},
+              rep_signed_at      = NOW(),
+              rep_ip             = ${repIp},
+              rep_user_agent     = ${repUa},
+              updated_at         = NOW()
+          WHERE id = ${existingAm.id} AND contractor_id = ${repId} AND status = 'pending_rep'
+          RETURNING *
+        `;
+        if (!signedAm) return send(res, 400, { success: false, error: 'Amendment status changed before signing.' });
+
+        await sql`
+          INSERT INTO "ContractorCompensationRule" (id, contractor_id, commission_rate, commission_duration_months, retainer_cents, signup_bonus_cents, created_at, updated_at)
+          VALUES (gen_random_uuid()::text, ${repId}, ${signedAm.new_commission_rate}, ${signedAm.new_duration_months}, ${signedAm.new_retainer_cents}, ${signedAm.new_signup_bonus_cents}, NOW(), NOW())
+          ON CONFLICT (contractor_id) DO UPDATE SET
+            commission_rate            = ${signedAm.new_commission_rate},
+            commission_duration_months = ${signedAm.new_duration_months},
+            retainer_cents             = ${signedAm.new_retainer_cents},
+            signup_bonus_cents         = ${signedAm.new_signup_bonus_cents},
+            updated_at                 = NOW()
+        `;
+
+        if (signedAm.apply_to_existing_merchants) {
+          if (signedAm.new_duration_months === null || signedAm.new_duration_months === undefined) {
+            await sql`
+              UPDATE "ContractorMerchantAttribution"
+              SET commission_end_date = NULL,
+                  updated_at          = NOW()
+              WHERE contractor_id = ${repId} AND commission_start_date IS NOT NULL
+            `;
+          } else {
+            await sql`
+              UPDATE "ContractorMerchantAttribution"
+              SET commission_end_date = commission_start_date + make_interval(months => ${Number(signedAm.new_duration_months)}),
+                  updated_at          = NOW()
+              WHERE contractor_id = ${repId} AND commission_start_date IS NOT NULL
+            `;
+          }
+        }
+
+        try {
+          const SibApiV3Sdk = require('sib-api-v3-sdk');
+          const sibClient   = SibApiV3Sdk.ApiClient.instance;
+          sibClient.authentications['api-key'].apiKey = process.env.BREVO_API_KEY;
+          const transactional = new SibApiV3Sdk.TransactionalEmailsApi();
+          const summaryHtml = `
+            <ul>
+              <li><strong>Commission Rate:</strong> ${fmtAmendPct(signedAm.prev_commission_rate)} &rarr; ${fmtAmendPct(signedAm.new_commission_rate)}</li>
+              <li><strong>Commission Term:</strong> ${fmtAmendDuration(signedAm.prev_duration_months)} &rarr; ${fmtAmendDuration(signedAm.new_duration_months)}</li>
+              <li><strong>Monthly Retainer:</strong> ${fmtAmendMoney(signedAm.prev_retainer_cents)} &rarr; ${fmtAmendMoney(signedAm.new_retainer_cents)}</li>
+              <li><strong>Sign-Up Bonus:</strong> ${fmtAmendMoney(signedAm.prev_signup_bonus_cents)} &rarr; ${fmtAmendMoney(signedAm.new_signup_bonus_cents)}</li>
+            </ul>
+          `;
+          await Promise.all([
+            transactional.sendTransacEmail({
+              sender:      { name: 'Perkfinity System', email: 'support@perkfinity.net' },
+              to:          [{ email: 'support@perkfinity.net', name: 'Admin' }],
+              subject:     `✅ ICA Amendment #${signedAm.amendment_number} Signed — ${existingAm.full_name}`,
+              htmlContent: `<h2>ICA Amendment #${signedAm.amendment_number} Executed</h2><p><strong>${existingAm.full_name}</strong> (${existingAm.email}) electronically signed Amendment #${signedAm.amendment_number} as <em>${sigName}</em>. Live compensation terms are now active.</p>${summaryHtml}`,
+            }),
+            transactional.sendTransacEmail({
+              sender:      { name: 'Perkfinity', email: 'support@perkfinity.net' },
+              to:          [{ email: existingAm.email, name: existingAm.full_name }],
+              subject:     `Perkfinity ICA Amendment #${signedAm.amendment_number} — Executed Copy Confirmation`,
+              htmlContent: `<h2>Amendment #${signedAm.amendment_number} Confirmed</h2><p>Hi ${existingAm.full_name},</p><p>Thank you for electronically signing Amendment #${signedAm.amendment_number} to your Perkfinity Independent Contractor Agreement. Your updated compensation terms are now active and you can download the executed PDF anytime inside your <a href="https://www.perkfinity.net/reps/">Perkfinity Rep Portal</a> under <strong>Compliance &amp; Tax</strong>.</p>${summaryHtml}`,
+            })
+          ]);
+        } catch (emailErr) {
+          console.error('[sign-amendment] Email notification failed:', emailErr.message);
+        }
+
+        return send(res, 200, { success: true, data: signedAm, message: `Amendment #${signedAm.amendment_number} signed and activated.` });
+      }
     }
 
     // ── GET /api/v1/rep/merchants ────────────────────────────────
@@ -12209,7 +12432,7 @@ Working this way is harder and more expensive. The actives still have to earn th
           `;
           if (!gcRow) return send(res, 404, { success: false, error: 'Contractor not found.' });
           // Fetch related data in parallel
-          const [gcMerchants, gcBonuses, gcPayouts] = await Promise.all([
+          const [gcMerchants, gcBonuses, gcPayouts, gcAmendments] = await Promise.all([
             sql`SELECT a.id AS attribution_id, a.commission_start_date, a.commission_end_date,
                        a.retention_bonuses_paid, COALESCE(a.signup_bonus_paid, false) AS signup_bonus_paid, a.source, a.created_at AS attributed_at,
                        me.id AS merchant_id, me.business_name, me.subscription_tier AS tier,
@@ -12222,6 +12445,7 @@ Working this way is harder and more expensive. The actives still have to earn th
                 ORDER BY a.created_at DESC`,
             sql`SELECT * FROM "ContractorSpecialBonus" WHERE contractor_id = ${m[1]} ORDER BY created_at DESC`,
             sql`SELECT * FROM "ContractorPayout" WHERE contractor_id = ${m[1]} ORDER BY created_at DESC`,
+            sql`SELECT * FROM "ContractorAmendment" WHERE contractor_id = ${m[1]} ORDER BY amendment_number DESC`.catch(() => []),
           ]);
           // Territory and quota (new tables — defensive)
           let gcTerritory = null; let gcQuota = null;
@@ -12237,7 +12461,7 @@ Working this way is harder and more expensive. The actives still have to earn th
               gcQuota = { ...q, current_count: qCount, percent: Math.min(Math.round((qCount / (q.quota_target || 30)) * 100), 100), days_remaining: Math.max(0, Math.ceil((new Date(q.period_end) - new Date()) / 86400000)) };
             }
           } catch (_) {}
-          return send(res, 200, { success: true, data: { ...gcRow, attributed_merchants: gcMerchants, special_bonuses: gcBonuses, payouts: gcPayouts, territory: gcTerritory, quota: gcQuota } });
+          return send(res, 200, { success: true, data: { ...gcRow, attributed_merchants: gcMerchants, special_bonuses: gcBonuses, payouts: gcPayouts, amendments: gcAmendments, territory: gcTerritory, quota: gcQuota } });
         }
       }
 
@@ -12284,9 +12508,31 @@ Working this way is harder and more expensive. The actives still have to earn th
                 entity_type    = COALESCE(${ucEntityType !== undefined ? ucEntityType : null}, entity_type),
                 updated_at     = NOW()
             WHERE id = ${m[1]}
-            RETURNING id, full_name, legal_name, email, phone, address, referral_code, status, ica_status, stripe_onboarding_status, stripe_account_id, payment_method, notes, entity_type, created_at, updated_at
+            RETURNING id, full_name, legal_name, email, phone, address, referral_code, status, ica_status, ica_company_signatory, ica_signed_at, ica_signature_name, ica_signed_snapshot, stripe_onboarding_status, stripe_account_id, payment_method, notes, entity_type, created_at, updated_at
           `;
           if (!ucUpdated) return send(res, 404, { success: false, error: 'Contractor not found.' });
+          if (ucData.ica_status === 'signed' && !ucUpdated.ica_signed_snapshot) {
+            const [ctrSnap] = await sql`
+              SELECT c.*, r.commission_rate, r.commission_duration_months, r.retainer_cents, COALESCE(r.signup_bonus_cents, 0)::int AS signup_bonus_cents
+              FROM "Contractor" c
+              LEFT JOIN "ContractorCompensationRule" r ON r.contractor_id = c.id
+              WHERE c.id = ${m[1]} LIMIT 1
+            `;
+            if (ctrSnap) {
+              const [terr] = await sql`SELECT zip_codes FROM "ContractorTerritory" WHERE contractor_id = ${m[1]} AND status = 'active' LIMIT 1`;
+              const stripeBusinessType = await lookupStripeBusinessType(ctrSnap.stripe_account_id);
+              const signedAt = new Date();
+              const sigName = ctrSnap.ica_signature_name || ctrSnap.full_name;
+              const snapshot = buildIcaSnapshot(ctrSnap, terr, sigName, stripeBusinessType, signedAt);
+              await sql`
+                UPDATE "Contractor"
+                SET ica_signed_at       = COALESCE(ica_signed_at, ${signedAt.toISOString()}::timestamp),
+                    ica_signature_name  = COALESCE(ica_signature_name, ${sigName}),
+                    ica_signed_snapshot = ${JSON.stringify(snapshot)}::jsonb
+                WHERE id = ${m[1]} AND ica_signed_snapshot IS NULL
+              `;
+            }
+          }
           return send(res, 200, { success: true, data: ucUpdated });
         }
       }
@@ -12444,6 +12690,14 @@ Working this way is harder and more expensive. The actives still have to earn th
       const m = url.match(/^\/api\/v1\/admin\/contractors\/([^/]+)\/compensation$/);
       if (m && method === 'POST') {
         if (!verifyAdminAuth(req)) return send(res, 401, { success: false, error: 'Unauthorized' });
+        const [ctrCheck] = await sql`SELECT id, ica_status FROM "Contractor" WHERE id = ${m[1]} LIMIT 1`;
+        if (!ctrCheck) return send(res, 404, { success: false, error: 'Contractor not found.' });
+        if (ctrCheck.ica_status === 'signed') {
+          return send(res, 409, {
+            success: false,
+            error: 'Cannot directly overwrite compensation after ICA is signed. Please issue an electronic Amendment instead.'
+          });
+        }
         const compData = req.body || {};
         const compRate = Math.min(Math.max(parseFloat(compData.commission_rate) || 0.25, 0), 0.50);
         const isOngoing = compData.commission_duration_months === null || compData.commission_duration_months === undefined || compData.commission_duration_months === '' || compData.commission_duration_months === 'ongoing';
@@ -12902,28 +13156,213 @@ Working this way is harder and more expensive. The actives still have to earn th
           WHERE c.id = ${contractorId} LIMIT 1
         `;
         if (!ctr) return send(res, 404, { success: false, error: 'Contractor not found.' });
-        
-        const [terr] = await sql`SELECT zip_codes FROM "ContractorTerritory" WHERE contractor_id = ${contractorId} AND status = 'active' LIMIT 1`;
 
         const { generateICAPdf } = require('./lib/generate-ica.js');
-        const pdfBuffer = await generateICAPdf({
-          contractorName: ctr.legal_name || ctr.full_name,
-          contractorEmail: ctr.email,
-          agreementDate: ctr.ica_status === 'signed' ? ctr.updated_at : new Date(),
-          territoryZips: terr && terr.zip_codes ? terr.zip_codes : [], 
-          commissionRate: ctr.commission_rate != null ? ctr.commission_rate : 25,
-          commissionDurationMonths: ctr.commission_duration_months !== undefined ? ctr.commission_duration_months : null,
-          retainerAmount: (ctr.retainer_cents || 0) / 100,
-          signupBonusAmount: (ctr.signup_bonus_cents || 0) / 100,
-          isSigned: ctr.ica_status === 'signed',
-          signatureName: ctr.full_name,
-          companySignatory: ctr.ica_company_signatory,
-          signedDate: ctr.updated_at
-        });
+        let pdfInput;
+        if (ctr.ica_status === 'signed' && ctr.ica_signed_snapshot && typeof ctr.ica_signed_snapshot === 'object') {
+          pdfInput = ctr.ica_signed_snapshot;
+        } else {
+          const [terr] = await sql`SELECT zip_codes FROM "ContractorTerritory" WHERE contractor_id = ${contractorId} AND status = 'active' LIMIT 1`;
+          const stripeBusinessType = await lookupStripeBusinessType(ctr.stripe_account_id);
+          pdfInput = {
+            contractorName: ctr.legal_name || ctr.full_name,
+            contractorEmail: ctr.email,
+            entityType: ctr.entity_type,
+            stripeBusinessType,
+            agreementDate: ctr.ica_status === 'signed' ? (ctr.ica_signed_at || ctr.updated_at) : new Date(),
+            territoryZips: terr && terr.zip_codes ? terr.zip_codes : [],
+            commissionRate: ctr.commission_rate != null ? ctr.commission_rate : 25,
+            commissionDurationMonths: ctr.commission_duration_months !== undefined ? ctr.commission_duration_months : null,
+            retainerAmount: (ctr.retainer_cents || 0) / 100,
+            signupBonusAmount: (ctr.signup_bonus_cents || 0) / 100,
+            isSigned: ctr.ica_status === 'signed',
+            signatureName: ctr.ica_signature_name || ctr.full_name,
+            companySignatory: ctr.ica_company_signatory,
+            signedDate: ctr.ica_signed_at || ctr.updated_at
+          };
+        }
+        const pdfBuffer = await generateICAPdf(pdfInput);
 
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader('Content-Disposition', `inline; filename="ICA_${ctr.full_name.replace(/\s+/g, '_')}.pdf"`);
         return res.end(pdfBuffer);
+      }
+    }
+
+    // ── POST /api/v1/admin/contractors/:id/amendments ───────────────────
+    {
+      const m = url.match(/^\/api\/v1\/admin\/contractors\/([^/]+)\/amendments$/);
+      if (m && method === 'POST') {
+        if (!verifyAdminAuth(req)) return send(res, 401, { success: false, error: 'Unauthorized' });
+        const contractorId = m[1];
+        const data = req.body || {};
+        const adminSignatory = String(data.admin_signatory || '').trim();
+        if (!adminSignatory) return send(res, 400, { success: false, error: 'Authorized company signature name is required.' });
+
+        const [ctr] = await sql`
+          SELECT c.*, r.commission_rate, r.commission_duration_months, r.retainer_cents, COALESCE(r.signup_bonus_cents, 0)::int AS signup_bonus_cents
+          FROM "Contractor" c
+          LEFT JOIN "ContractorCompensationRule" r ON r.contractor_id = c.id
+          WHERE c.id = ${contractorId}
+          LIMIT 1
+        `;
+        if (!ctr) return send(res, 404, { success: false, error: 'Contractor not found.' });
+        if (ctr.ica_status !== 'signed') {
+          return send(res, 400, { success: false, error: 'Original ICA must be signed before creating an Amendment. Use Edit Compensation directly while unsigned.' });
+        }
+
+        const [pending] = await sql`
+          SELECT id, amendment_number
+          FROM "ContractorAmendment"
+          WHERE contractor_id = ${contractorId} AND status = 'pending_rep'
+          LIMIT 1
+        `;
+        if (pending) {
+          return send(res, 409, {
+            success: false,
+            error: `Amendment #${pending.amendment_number} is already awaiting contractor signature. Please void it first before creating a new amendment.`
+          });
+        }
+
+        const newRate = Math.min(Math.max(parseFloat(data.commission_rate) || 0.25, 0), 0.50);
+        const isOngoing = data.commission_duration_months === null || data.commission_duration_months === undefined || data.commission_duration_months === '' || data.commission_duration_months === 'ongoing';
+        const newDur = isOngoing ? null : Math.max(parseInt(data.commission_duration_months, 10) || 1, 1);
+        const newRet = Math.max(parseInt(data.retainer_cents, 10) || 0, 0);
+        const newBonus = Math.max(parseInt(data.signup_bonus_cents, 10) || 0, 0);
+        const applyExisting = Boolean(data.apply_to_existing_merchants);
+        const notes = data.notes ? String(data.notes).trim() : null;
+
+        const prevRate = ctr.commission_rate != null ? Number(ctr.commission_rate) : 0.25;
+        const prevDur = ctr.commission_duration_months !== undefined ? ctr.commission_duration_months : null;
+        const prevRet = Number(ctr.retainer_cents) || 0;
+        const prevBonus = Number(ctr.signup_bonus_cents) || 0;
+
+        const unchanged = Math.abs(prevRate - newRate) < 0.0001 &&
+                          (prevDur ?? null) === (newDur ?? null) &&
+                          prevRet === newRet &&
+                          prevBonus === newBonus;
+        if (unchanged && !notes) {
+          return send(res, 400, { success: false, error: 'Please change at least one compensation term (or add written notes) to issue an Amendment.' });
+        }
+
+        const [numRow] = await sql`
+          SELECT COALESCE(MAX(amendment_number), 0)::int + 1 AS next_num
+          FROM "ContractorAmendment"
+          WHERE contractor_id = ${contractorId}
+        `;
+        const nextNum = numRow?.next_num || 1;
+        const amendId = crypto.randomUUID();
+        const adminIp = getClientIp(req);
+
+        const [created] = await sql`
+          INSERT INTO "ContractorAmendment" (
+            id, contractor_id, amendment_number, status,
+            prev_commission_rate, prev_duration_months, prev_retainer_cents, prev_signup_bonus_cents,
+            new_commission_rate, new_duration_months, new_retainer_cents, new_signup_bonus_cents,
+            apply_to_existing_merchants, notes,
+            admin_signatory, admin_signed_at, admin_ip, sent_at, created_at, updated_at
+          ) VALUES (
+            ${amendId}, ${contractorId}, ${nextNum}, 'pending_rep',
+            ${prevRate}, ${prevDur}, ${prevRet}, ${prevBonus},
+            ${newRate}, ${newDur}, ${newRet}, ${newBonus},
+            ${applyExisting}, ${notes},
+            ${adminSignatory}, NOW(), ${adminIp}, NOW(), NOW(), NOW()
+          )
+          RETURNING *
+        `;
+
+        let emailSent = false;
+        try {
+          const SibApiV3Sdk = require('sib-api-v3-sdk');
+          const sibClient   = SibApiV3Sdk.ApiClient.instance;
+          sibClient.authentications['api-key'].apiKey = process.env.BREVO_API_KEY;
+          const transactional = new SibApiV3Sdk.TransactionalEmailsApi();
+          const changesHtml = `
+            <ul>
+              <li><strong>Commission Rate:</strong> ${fmtAmendPct(prevRate)} &rarr; <strong>${fmtAmendPct(newRate)}</strong></li>
+              <li><strong>Commission Duration:</strong> ${fmtAmendDuration(prevDur)} &rarr; <strong>${fmtAmendDuration(newDur)}</strong></li>
+              <li><strong>Monthly Retainer:</strong> ${fmtAmendMoney(prevRet)} &rarr; <strong>${fmtAmendMoney(newRet)}</strong></li>
+              <li><strong>Merchant Sign-Up Bonus:</strong> ${fmtAmendMoney(prevBonus)} &rarr; <strong>${fmtAmendMoney(newBonus)}</strong></li>
+              <li><strong>Scope:</strong> ${applyExisting ? 'Applies to new AND previously attributed active merchants' : 'Applies prospectively to newly onboarded merchants'}</li>
+            </ul>
+            ${notes ? `<p><strong>Notes:</strong> ${notes.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>` : ''}
+          `;
+          await transactional.sendTransacEmail({
+            sender:      { name: 'Perkfinity', email: 'support@perkfinity.net' },
+            to:          [{ email: ctr.email, name: ctr.full_name }],
+            subject:     `Action Required: ICA Amendment #${nextNum} Ready for Your Signature`,
+            htmlContent: `<h2>ICA Amendment #${nextNum} Ready to Sign</h2><p>Hi ${ctr.full_name},</p><p>${adminSignatory} has drafted and countersigned <strong>Amendment #${nextNum}</strong> to your Perkfinity Independent Contractor Agreement:</p>${changesHtml}<p><a href="https://www.perkfinity.net/reps/" style="display:inline-block;padding:12px 22px;background:#7c3aed;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:bold;">Review &amp; Sign in Rep Portal</a></p><p style="color:#64748b;font-size:12px;">Your existing agreement remains in effect until you review and electronically sign this amendment.</p>`,
+          });
+          emailSent = true;
+        } catch (emailErr) {
+          console.error('[amendment] Brevo email error:', emailErr.message);
+        }
+
+        return send(res, 200, {
+          success: true,
+          data: created,
+          emailSent,
+          message: `Amendment #${nextNum} signed by ${adminSignatory}${emailSent ? ' and emailed to ' + ctr.email : ' (saved; email delivery skipped/failed)'}.`
+        });
+      }
+    }
+
+    // ── GET /api/v1/admin/contractors/:id/amendments/:aid/pdf ───────────
+    {
+      const m = url.match(/^\/api\/v1\/admin\/contractors\/([^/]+)\/amendments\/([^/]+)\/pdf$/);
+      if (m && method === 'GET') {
+        if (!verifyAdminAuth(req)) return send(res, 401, { success: false, error: 'Unauthorized' });
+        const [, contractorId, amendId] = m;
+        const [am] = await sql`
+          SELECT a.*, c.full_name, c.legal_name, c.email, c.ica_signed_at, c.created_at AS ctr_created_at
+          FROM "ContractorAmendment" a
+          JOIN "Contractor" c ON c.id = a.contractor_id
+          WHERE a.id = ${amendId} AND a.contractor_id = ${contractorId}
+          LIMIT 1
+        `;
+        if (!am) return send(res, 404, { success: false, error: 'Amendment not found.' });
+
+        const { generateAmendmentPdf } = require('./lib/generate-ica.js');
+        const pdfBuffer = await generateAmendmentPdf(buildAmendmentPdfInput(am));
+
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `inline; filename="ICA_Amendment_${am.amendment_number}_${am.full_name.replace(/\s+/g, '_')}.pdf"`);
+        return res.end(pdfBuffer);
+      }
+    }
+
+    // ── POST /api/v1/admin/contractors/:id/amendments/:aid/void ─────────
+    {
+      const m = url.match(/^\/api\/v1\/admin\/contractors\/([^/]+)\/amendments\/([^/]+)\/void$/);
+      if (m && method === 'POST') {
+        if (!verifyAdminAuth(req)) return send(res, 401, { success: false, error: 'Unauthorized' });
+        const [, contractorId, amendId] = m;
+        const data = req.body || {};
+        const voidReason = data.void_reason ? String(data.void_reason).trim() : null;
+
+        const [existing] = await sql`
+          SELECT * FROM "ContractorAmendment"
+          WHERE id = ${amendId} AND contractor_id = ${contractorId}
+          LIMIT 1
+        `;
+        if (!existing) return send(res, 404, { success: false, error: 'Amendment not found.' });
+        if (existing.status === 'signed') {
+          return send(res, 400, { success: false, error: 'Signed amendments cannot be voided. Issue a new Amendment to supersede terms.' });
+        }
+        if (existing.status === 'voided') {
+          return send(res, 400, { success: false, error: 'Amendment is already voided.' });
+        }
+
+        const [voided] = await sql`
+          UPDATE "ContractorAmendment"
+          SET status      = 'voided',
+              voided_at   = NOW(),
+              void_reason = ${voidReason},
+              updated_at  = NOW()
+          WHERE id = ${amendId} AND contractor_id = ${contractorId} AND status = 'pending_rep'
+          RETURNING *
+        `;
+        return send(res, 200, { success: true, data: voided, message: `Amendment #${existing.amendment_number} voided.` });
       }
     }
 

@@ -387,4 +387,183 @@ function generateICAPdf(p) {
   });
 }
 
-module.exports = { generateICAPdf };
+function fmtPct(rate) {
+  const n = Number(rate);
+  if (!Number.isFinite(n)) return '25%';
+  const pct = n <= 1 ? Math.round(n * 10000) / 100 : n;
+  return `${pct}%`;
+}
+
+function fmtDurationMonths(months) {
+  if (months === null || months === undefined || months === '') return 'Ongoing (No End Date)';
+  const m = Number(months);
+  return `${m} Month${m === 1 ? '' : 's'}`;
+}
+
+function fmtUsd(dollars) {
+  const n = Number(dollars) || 0;
+  return `$${n.toLocaleString('en-US', { minimumFractionDigits: n % 1 === 0 ? 0 : 2, maximumFractionDigits: 2 })}`;
+}
+
+/**
+ * generateAmendmentPdf
+ * Generates an Amendment No. N to the Independent Contractor Agreement
+ */
+function generateAmendmentPdf(p) {
+  return new Promise((resolve, reject) => {
+    const doc = new PDFDoc({ margin: 64, size: 'LETTER' });
+    const chunks = [];
+    doc.on('data', c => chunks.push(c));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.on('error', reject);
+
+    const W = doc.page.width - 128;
+    const BODY_SIZE = 10;
+    const amendNum = Number(p.amendmentNumber) || 1;
+    const isSigned = p.status === 'signed' && Boolean(p.repSignatureName);
+    const isVoided = p.status === 'voided';
+    const effDate = p.effectiveDate || p.repSignedAt || p.adminSignedAt || new Date();
+
+    const div = () => {
+      doc.moveDown(0.35);
+      doc.moveTo(64, doc.y).lineTo(64 + W, doc.y).stroke('#cccccc');
+      doc.moveDown(0.5);
+    };
+
+    const h2 = (text) => {
+      doc.font('Helvetica-Bold').fontSize(11).fillColor('#1a1a2e').text(text);
+      doc.moveDown(0.2);
+      doc.fillColor('#222222');
+    };
+
+    const pBody = (text) => {
+      doc.font('Helvetica').fontSize(BODY_SIZE).fillColor('#222222').text(text, { lineGap: 2.5 });
+      doc.moveDown(0.35);
+    };
+
+    if (isVoided) {
+      doc.font('Helvetica-Bold').fontSize(10).fillColor('#b91c1c')
+         .text(`STATUS: VOIDED${p.voidedAt ? ' ON ' + fmtDate(p.voidedAt).toUpperCase() : ''}${p.voidReason ? ' — ' + p.voidReason : ''}`, { align: 'center' });
+      doc.moveDown(0.25);
+    } else if (!isSigned) {
+      doc.font('Helvetica-Bold').fontSize(9.5).fillColor('#b45309')
+         .text('STATUS: COUNTERSIGNED BY COMPANY — AWAITING CONTRACTOR SIGNATURE', { align: 'center' });
+      doc.moveDown(0.25);
+    }
+
+    doc.font('Helvetica-Bold').fontSize(15).fillColor('#1a1a2e')
+       .text(`AMENDMENT NO. ${amendNum} TO INDEPENDENT CONTRACTOR AGREEMENT`, { align: 'center' });
+    doc.moveDown(0.2);
+    doc.font('Helvetica-Oblique').fontSize(10).fillColor('#555555')
+       .text('Perkfinity Sales Representative Program', { align: 'center' });
+    div();
+
+    pBody(`This Amendment No. ${amendNum} ("Amendment") is made effective as of ${fmtDate(effDate)} ("Amendment Effective Date"), pursuant to Section 15.2 of the Independent Contractor Agreement dated ${fmtDate(p.originalAgreementDate || effDate)} ("Original Agreement"), by and between Safe Box Financial Technologies and Education LLC d/b/a Perkfinity ("Company") and ${p.contractorName}${p.contractorEmail ? ' (' + p.contractorEmail + ')' : ''} ("Contractor").`);
+
+    h2('1. Amended Compensation Terms');
+    pBody('The Parties hereby agree to modify Section 6 (Compensation) of the Original Agreement as follows:');
+
+    const tableTop = doc.y + 2;
+    const col1 = 64;
+    const col2 = 64 + 170;
+    const col3 = 64 + 325;
+    const colW1 = 165;
+    const colW2 = 150;
+    const colW3 = W - 325;
+
+    doc.rect(col1, tableTop, W, 22).fill('#f1f5f9');
+    doc.font('Helvetica-Bold').fontSize(9.5).fillColor('#1a1a2e');
+    doc.text('Compensation Term', col1 + 8, tableTop + 6, { width: colW1 });
+    doc.text('Prior Term', col2 + 8, tableTop + 6, { width: colW2 });
+    doc.text('Amended Term', col3 + 8, tableTop + 6, { width: colW3 });
+
+    const rows = [
+      ['Commission Rate', fmtPct(p.prevCommissionRate), fmtPct(p.newCommissionRate)],
+      ['Commission Duration', fmtDurationMonths(p.prevDurationMonths), fmtDurationMonths(p.newDurationMonths)],
+      ['Monthly Retainer', `${fmtUsd(p.prevRetainerAmount)}/mo`, `${fmtUsd(p.newRetainerAmount)}/mo`],
+      ['Merchant Sign-Up Bonus', fmtUsd(p.prevSignupBonusAmount), fmtUsd(p.newSignupBonusAmount)],
+    ];
+
+    let rowY = tableTop + 22;
+    rows.forEach(([label, prevVal, newVal], idx) => {
+      const changed = prevVal !== newVal;
+      if (idx % 2 === 1) doc.rect(col1, rowY, W, 22).fill('#fafafa');
+      doc.moveTo(col1, rowY).lineTo(col1 + W, rowY).stroke('#e2e8f0');
+      doc.font('Helvetica-Bold').fontSize(9.5).fillColor('#334155').text(label, col1 + 8, rowY + 6, { width: colW1 });
+      doc.font('Helvetica').fontSize(9.5).fillColor('#64748b').text(prevVal, col2 + 8, rowY + 6, { width: colW2 });
+      doc.font(changed ? 'Helvetica-Bold' : 'Helvetica').fontSize(9.5).fillColor(changed ? '#1d4ed8' : '#334155')
+         .text(newVal, col3 + 8, rowY + 6, { width: colW3 });
+      rowY += 22;
+    });
+    doc.moveTo(col1, rowY).lineTo(col1 + W, rowY).stroke('#cbd5e1');
+    doc.x = 64;
+    doc.y = rowY + 12;
+
+    h2('2. Effective Scope & Attributed Merchants');
+    const scopeText = p.applyToExistingMerchants
+      ? 'Upon full execution by both Parties, the Amended Terms apply to all newly onboarded Merchants AND update the active commission duration end date for previously attributed active Merchants whose commission period has started.'
+      : 'Upon full execution by both Parties, the Amended Terms apply prospectively to newly onboarded Merchants and future commission accruals; previously attributed Merchants retain their existing commission schedule.';
+    pBody(scopeText);
+
+    if (p.notes && String(p.notes).trim()) {
+      h2('3. Additional Terms & Notes');
+      pBody(String(p.notes).trim());
+    }
+
+    h2(p.notes && String(p.notes).trim() ? '4. Ratification & Integration' : '3. Ratification & Integration');
+    pBody(`Except as expressly modified by this Amendment No. ${amendNum}, all other terms, covenants, territory provisions, confidentiality obligations, and independent contractor provisions of the Original Agreement (and any prior executed amendments) remain unchanged and in full force and effect.`);
+
+    if (doc.y > 575) doc.addPage();
+    div();
+    doc.font('Helvetica-Bold').fontSize(10.5).fillColor('#1a1a2e')
+       .text(`IN WITNESS WHEREOF, the Parties have executed this Amendment No. ${amendNum} electronically as of the dates set forth below.`);
+    doc.moveDown(0.8);
+
+    const sigY = doc.y;
+    const rightX = 64 + W / 2 + 12;
+    const colSigW = W / 2 - 12;
+    const adminName = p.adminSignatory || 'Nader Ordubadi';
+
+    // Left column — Company
+    doc.font('Helvetica-Bold').fontSize(BODY_SIZE).fillColor('#222222')
+       .text('Company (Safe Box Financial Technologies and Education LLC d/b/a Perkfinity)', 64, sigY, { width: colSigW });
+    const companyLineY = sigY + 42;
+    doc.moveTo(64, companyLineY).lineTo(64 + colSigW - 8, companyLineY).stroke('#333333');
+    doc.font('Helvetica-Oblique').fontSize(13).fillColor('#111827').text(adminName, 64, companyLineY - 15);
+    doc.font('Helvetica').fontSize(9.5).fillColor('#333333').text('Authorized Signature', 64, companyLineY + 5);
+    doc.text(`Name: ${adminName}`, 64, companyLineY + 19);
+    doc.text('Title: Founder & Authorized Signatory', 64, companyLineY + 33);
+    doc.text(`Date: ${fmtDate(p.adminSignedAt || effDate)}`, 64, companyLineY + 47);
+
+    // Right column — Contractor
+    doc.font('Helvetica-Bold').fontSize(BODY_SIZE).fillColor('#222222')
+       .text('Contractor', rightX, sigY, { width: colSigW });
+    const repLineY = companyLineY;
+    doc.moveTo(rightX, repLineY).lineTo(64 + W, repLineY).stroke('#333333');
+    if (isSigned) {
+      doc.font('Helvetica-Oblique').fontSize(13).fillColor('#111827').text(p.repSignatureName, rightX, repLineY - 15);
+    } else if (isVoided) {
+      doc.font('Helvetica-Bold').fontSize(10).fillColor('#b91c1c').text('[VOIDED — NOT EXECUTED]', rightX, repLineY - 14);
+    } else {
+      doc.font('Helvetica-Oblique').fontSize(9.5).fillColor('#94a3b8').text('[Awaiting Electronic Signature]', rightX, repLineY - 13);
+    }
+    doc.font('Helvetica').fontSize(9.5).fillColor('#333333').text('Contractor Signature', rightX, repLineY + 5);
+    doc.text(`Name: ${isSigned ? p.repSignatureName : p.contractorName}`, rightX, repLineY + 19);
+    doc.text(`Date: ${isSigned && p.repSignedAt ? fmtDate(p.repSignedAt) : (isVoided ? 'Voided' : 'Pending')}`, rightX, repLineY + 33);
+
+    doc.x = 64;
+    doc.y = repLineY + 68;
+    div();
+
+    const auditParts = [`Company signed by ${adminName} on ${fmtDate(p.adminSignedAt || effDate)}${p.adminIp ? ' (IP: ' + p.adminIp + ')' : ''}.`];
+    if (isSigned) {
+      auditParts.push(`Contractor signed by ${p.repSignatureName} on ${fmtDate(p.repSignedAt)}${p.repIp ? ' (IP: ' + p.repIp + ')' : ''}.`);
+    }
+    doc.font('Helvetica-Oblique').fontSize(8).fillColor('#666666')
+       .text(`${auditParts.join(' ')} Electronic signatures carry the same legal effect as handwritten signatures under the federal E-SIGN Act and California Civil Code § 1633.1 et seq.`, { align: 'center' });
+
+    doc.end();
+  });
+}
+
+module.exports = { generateICAPdf, generateAmendmentPdf };
