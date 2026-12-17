@@ -9454,6 +9454,33 @@ Working this way is harder and more expensive. The actives still have to earn th
           FROM "Merchant" m
           LEFT JOIN "MerchantUser" mu ON mu.merchant_id = m.id AND mu.role = 'owner'
           WHERE m.application_status IS NOT NULL
+            AND m.application_status != 'deleted'
+            AND COALESCE(m.billing_status, '') != 'deleted'
+            AND COALESCE(m.is_presetup, false) = false
+          ORDER BY m.created_at DESC
+        `;
+      } else if (statusFilter === 'needs_review') {
+        applications = await sql`
+          SELECT m.id, m.business_name, m.contact_name, m.phone, m.website, m.business_category,
+                 m.business_presence, m.subscription_tier, m.application_status, m.application_notes,
+                 m.billing_status, m.stripe_subscription_id,
+                 m.billing_starts_at_member_count, m.trial_days, m.trial_ends_at, m.stripe_customer_id, m.stripe_payment_method_id,
+                 m.welcome_offer_text, m.welcome_promo_code, m.promo_code,
+                 CASE
+                   WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
+                   WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
+                   WHEN m.logo_url LIKE 'https://%' THEN m.logo_url
+                   ELSE '__custom__'
+                 END AS logo_url,
+                 m.created_at, m.updated_at,
+                 m.member_limit, m.billing_cycle,
+                 mu.email as contact_email,
+                 (SELECT COUNT(*)::int FROM "MerchantMember" mm WHERE mm.merchant_id = m.id) as member_count
+          FROM "Merchant" m
+          LEFT JOIN "MerchantUser" mu ON mu.merchant_id = m.id AND mu.role = 'owner'
+          WHERE m.application_status IN ('pending', 'followup')
+            AND COALESCE(m.billing_status, '') != 'deleted'
+            AND COALESCE(m.is_presetup, false) = false
           ORDER BY m.created_at DESC
         `;
       } else {
@@ -9476,10 +9503,13 @@ Working this way is harder and more expensive. The actives still have to earn th
           FROM "Merchant" m
           LEFT JOIN "MerchantUser" mu ON mu.merchant_id = m.id AND mu.role = 'owner'
           WHERE m.application_status = ${statusFilter}
+            AND m.application_status != 'deleted'
+            AND COALESCE(m.billing_status, '') != 'deleted'
+            AND COALESCE(m.is_presetup, false) = false
           ORDER BY m.created_at DESC
         `;
       }
-      const pendingCount = applications.filter(a => a.application_status === 'pending').length;
+      const pendingCount = applications.filter(a => ['pending', 'followup'].includes(a.application_status)).length;
       const formattedApplications = applications.map(a => formatMerchantImages(a, req));
       return send(res, 200, { success: true, data: formattedApplications, pending_count: pendingCount });
     }
@@ -9496,7 +9526,10 @@ Working this way is harder and more expensive. The actives still have to earn th
         WHERE m.id = ${merchantId} LIMIT 1
       `;
       if (!merchant) return send(res, 404, { success: false, error: 'Merchant not found' });
-      if (merchant.application_status === 'approved') return send(res, 409, { success: false, error: 'Already approved' });
+      if (merchant.is_presetup) return send(res, 400, { success: false, error: 'Pre-Setup accounts cannot be managed through Applications.' });
+      if (!['pending', 'followup'].includes(merchant.application_status)) {
+        return send(res, 409, { success: false, error: `Cannot approve — application is currently ${merchant.application_status || 'not submitted'}` });
+      }
 
       const STRIPE_KEY = process.env.STRIPE_SECRET_KEY;
       let stripeSubscriptionId = null;
@@ -9704,7 +9737,10 @@ Working this way is harder and more expensive. The actives still have to earn th
         WHERE m.id = ${merchantId} LIMIT 1
       `;
       if (!merchant) return send(res, 404, { success: false, error: 'Merchant not found' });
-      if (merchant.application_status === 'approved') return send(res, 409, { success: false, error: 'Already approved' });
+      if (merchant.is_presetup) return send(res, 400, { success: false, error: 'Pre-Setup accounts cannot be managed through Applications.' });
+      if (!['pending', 'followup'].includes(merchant.application_status)) {
+        return send(res, 409, { success: false, error: `Cannot approve — application is currently ${merchant.application_status || 'not submitted'}` });
+      }
 
       const STRIPE_KEY = process.env.STRIPE_SECRET_KEY;
       if (STRIPE_KEY && merchant.stripe_payment_method_id) {
@@ -9772,6 +9808,7 @@ Working this way is harder and more expensive. The actives still have to earn th
         WHERE m.id = ${merchantId} LIMIT 1
       `;
       if (!merchant) return send(res, 404, { success: false, error: 'Merchant not found' });
+      if (merchant.is_presetup) return send(res, 400, { success: false, error: 'Pre-Setup accounts cannot be managed through Applications.' });
       if (!['pending', 'followup'].includes(merchant.application_status)) {
         return send(res, 409, { success: false, error: `Cannot decline — application is already ${merchant.application_status}` });
       }
@@ -9844,6 +9881,7 @@ Working this way is harder and more expensive. The actives still have to earn th
         WHERE m.id = ${merchantId} LIMIT 1
       `;
       if (!merchant) return send(res, 404, { success: false, error: 'Merchant not found' });
+      if (merchant.is_presetup) return send(res, 400, { success: false, error: 'Pre-Setup accounts cannot be managed through Applications.' });
       if (!['pending', 'followup'].includes(merchant.application_status)) {
         return send(res, 409, { success: false, error: `Cannot request follow-up — application is already ${merchant.application_status}` });
       }
