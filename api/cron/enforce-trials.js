@@ -22,6 +22,7 @@ const {
   sendTrialAlertEmail
 } = require('../_trial-helpers');
 const { ensureStripeCustomerTaxAddress } = require('../lib/_stripe-tax');
+const { startCommissionAttribution } = require('../lib/_contractor-attribution');
 
 function resolveStripePriceId(tier, billingCycle) {
   const isAnnual = billingCycle === 'annual';
@@ -199,11 +200,7 @@ async function runTrialEnforcement(sql, opts = {}) {
           SET status = 'active', updated_at = NOW()
           WHERE merchant_id = ${m.id} AND campaign_type = 'initial' AND status = 'expired'
         `;
-        await sql`
-          UPDATE "ContractorMerchantAttribution"
-          SET commission_start_date = NOW(), updated_at = NOW()
-          WHERE merchant_id = ${m.id} AND commission_start_date IS NULL
-        `;
+        await startCommissionAttribution(sql, m.id);
         if (recipients.merchantEmail) {
           await sendTrialAlertEmail({
             SibApiV3Sdk,

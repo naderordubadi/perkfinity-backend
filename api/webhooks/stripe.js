@@ -17,6 +17,7 @@
 const Stripe = require('stripe');
 const { neon } = require('@neondatabase/serverless');
 const { extractInvoiceTaxSplit } = require('../lib/_stripe-tax');
+const { getPacificYear, startCommissionAttribution } = require('../lib/_contractor-attribution');
 
 function resolveStripeSubscriptionPeriodEnd(sub, billingCycle = 'monthly') {
   const rawSec = Number(sub?.current_period_end || sub?.items?.data?.[0]?.current_period_end || 0);
@@ -218,11 +219,7 @@ module.exports = async (req, res) => {
               SET status = 'active', updated_at = NOW()
               WHERE merchant_id = ${merchantId} AND campaign_type = 'initial' AND status = 'expired'
             `;
-            await sql`
-              UPDATE "ContractorMerchantAttribution"
-              SET commission_start_date = NOW(), updated_at = NOW()
-              WHERE merchant_id = ${merchantId} AND commission_start_date IS NULL
-            `;
+            await startCommissionAttribution(sql, merchantId);
             console.log(`[Stripe] Merchant ${merchantId} upgraded to ${toTier || 'active plan'} via checkout`);
           }
         } else if (session.mode === 'payment' && session.metadata?.billing_cycle === 'lifetime') {
@@ -292,11 +289,7 @@ module.exports = async (req, res) => {
           `;
 
           // Start commission attribution
-          await sql`
-            UPDATE "ContractorMerchantAttribution"
-            SET commission_start_date = NOW(), updated_at = NOW()
-            WHERE merchant_id = ${merchantId} AND commission_start_date IS NULL
-          `;
+          await startCommissionAttribution(sql, merchantId);
 
           console.log(`[Stripe] Merchant ${merchantId} upgraded to lifetime via checkout. Invoice and attribution created.`);
         }
@@ -515,11 +508,7 @@ module.exports = async (req, res) => {
         `;
 
         // Start commission if there's an active attribution waiting for the first payment
-        await sql`
-          UPDATE "ContractorMerchantAttribution"
-          SET commission_start_date = NOW(), updated_at = NOW()
-          WHERE merchant_id = ${merchant.id} AND commission_start_date IS NULL
-        `;
+        await startCommissionAttribution(sql, merchant.id);
 
         console.log(`[Stripe] Payment succeeded for merchant ${merchant.id} (${merchant.business_name})`);
         break;
@@ -828,9 +817,9 @@ module.exports = async (req, res) => {
             RETURNING *
           `;
           
-          const mpYear = new Date().getFullYear();
+          const mpYear = getPacificYear();
           for (const p of processingPayouts) {
-            const mpBonusCents = p.milestone_bonus_cents + p.retention_bonus_cents + p.special_bonus_cents;
+            const mpBonusCents = (p.milestone_bonus_cents || 0) + (p.retention_bonus_cents || 0) + (p.signup_bonus_cents || 0) + (p.special_bonus_cents || 0);
             await sql`
               INSERT INTO "ContractorEarningsSummary" (id, contractor_id, year, commission_ytd_cents, retainer_ytd_cents, bonus_ytd_cents, total_ytd_cents, updated_at)
               VALUES (gen_random_uuid()::text, ${p.contractor_id}, ${mpYear}, ${p.commission_cents}, ${p.retainer_cents}, ${mpBonusCents}, ${p.total_cents}, NOW())

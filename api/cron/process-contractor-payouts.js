@@ -1,5 +1,6 @@
 const { neon } = require('@neondatabase/serverless');
 const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
+const { getPacificYear } = require('../lib/_contractor-attribution');
 
 module.exports = async (req, res) => {
   try {
@@ -14,6 +15,7 @@ module.exports = async (req, res) => {
       WHERE p.status = 'approved'
         AND c.stripe_onboarding_status = 'complete'
         AND c.stripe_account_id IS NOT NULL
+        AND LOWER(COALESCE(c.payment_method, 'stripe_connect')) IN ('stripe_connect', 'stripe')
     `;
 
     const results = { successful: 0, failed: 0, errors: [] };
@@ -70,8 +72,8 @@ async function markProcessing(sql, p, reference) {
 }
 
 async function markPaid(sql, p, reference) {
-  const mpYear = new Date().getFullYear();
-  const mpBonusCents = p.milestone_bonus_cents + p.retention_bonus_cents + p.special_bonus_cents;
+  const mpYear = getPacificYear();
+  const mpBonusCents = (p.milestone_bonus_cents || 0) + (p.retention_bonus_cents || 0) + (p.signup_bonus_cents || 0) + (p.special_bonus_cents || 0);
   
   await sql`
     UPDATE "ContractorPayout"

@@ -20,6 +20,10 @@ const {
   extractInvoiceTaxSplit
 } = require('./lib/_stripe-tax');
 const {
+  getPacificYear,
+  startCommissionAttribution
+} = require('./lib/_contractor-attribution');
+const {
   toPositiveIntOrNull,
   toNonNegativeIntOrNull,
   getTierMemberCap,
@@ -413,11 +417,7 @@ async function checkAndTriggerAutoTierUpgrade(sql, merchantId) {
                   updated_at = NOW()
               WHERE id = ${merchantId} AND stripe_subscription_id IS NULL
             `;
-            await sql`
-              UPDATE "ContractorMerchantAttribution"
-              SET commission_start_date = NOW(), updated_at = NOW()
-              WHERE merchant_id = ${merchantId} AND commission_start_date IS NULL
-            `;
+            await startCommissionAttribution(sql, merchantId);
             try {
               const recipients = await getMerchantAndRepRecipients(sql, merchantId);
               if (recipients.merchantEmail) {
@@ -3383,11 +3383,7 @@ Working this way is harder and more expensive. The actives still have to earn th
           WHERE id = ${merchantId}
         `;
 
-        await sql`
-          UPDATE "ContractorMerchantAttribution"
-          SET commission_start_date = NOW(), updated_at = NOW()
-          WHERE merchant_id = ${merchantId} AND commission_start_date IS NULL
-        `;
+        await startCommissionAttribution(sql, merchantId);
 
         try {
           if (claimMerch.website && (!claimMerch.seo_enrichment_status || claimMerch.seo_enrichment_status === 'pending')) {
@@ -7563,8 +7559,8 @@ Working this way is harder and more expensive. The actives still have to earn th
           AND i.status = 'paid'
           AND COALESCE(i.subtotal_cents, i.amount_cents) > 0
           AND m.subscription_tier NOT IN ('free_for_life', 'trial', 'free')
-          AND (i.paid_at >= a.commission_start_date)
-          AND (a.commission_end_date IS NULL OR i.paid_at <= a.commission_end_date)
+          AND ((i.paid_at AT TIME ZONE 'America/Los_Angeles')::date >= a.commission_start_date)
+          AND (a.commission_end_date IS NULL OR (i.paid_at AT TIME ZONE 'America/Los_Angeles')::date <= a.commission_end_date)
       `;
 
       const liveCommissionCents = liveEarnedInvoices.reduce((sum, inv) => sum + Math.round(inv.amount_cents * commRate), 0);
@@ -7599,8 +7595,8 @@ Working this way is harder and more expensive. The actives still have to earn th
         return send(res, 200, { success: true, gated: true, message: 'Complete Stripe onboarding to view payouts.' });
       const repPayoutsList = await sql`
         SELECT id, period_start, period_end, commission_cents, retainer_cents,
-               milestone_bonus_cents, retention_bonus_cents, special_bonus_cents,
-               total_cents, status, payment_method, paid_at, created_at, breakdown
+               milestone_bonus_cents, retention_bonus_cents, COALESCE(signup_bonus_cents, 0)::int AS signup_bonus_cents,
+               special_bonus_cents, total_cents, status, payment_method, paid_at, created_at, breakdown
         FROM "ContractorPayout"
         WHERE contractor_id = ${repId}
         ORDER BY created_at DESC
@@ -9622,11 +9618,7 @@ Working this way is harder and more expensive. The actives still have to earn th
                 `;
 
                 // Start commission attribution
-                await sql`
-                  UPDATE "ContractorMerchantAttribution"
-                  SET commission_start_date = NOW(), updated_at = NOW()
-                  WHERE merchant_id = ${merchantId} AND commission_start_date IS NULL
-                `;
+                await startCommissionAttribution(sql, merchantId);
               } else {
                 // Standard: Recurring Subscription
                 const canAutoTaxAdminSub = await ensureStripeCustomerTaxAddress(stripeClient, sql, merchantId, merchant.stripe_customer_id);
@@ -10473,12 +10465,7 @@ Working this way is harder and more expensive. The actives still have to earn th
       await notifyIndexNowForMerchant(sql, merchant_id);
 
       // Start commission clock for any attributed contractor rep if not already started
-      await sql`
-        UPDATE "ContractorMerchantAttribution"
-        SET commission_start_date = NOW(),
-            updated_at            = NOW()
-        WHERE merchant_id = ${merchant_id} AND commission_start_date IS NULL
-      `.catch(() => {});
+      await startCommissionAttribution(sql, merchant_id).catch(() => {});
 
       if (confirmedBillingCycle === 'lifetime') {
         const checkoutPoufSplit = extractInvoiceTaxSplit(session);
@@ -10590,11 +10577,7 @@ Working this way is harder and more expensive. The actives still have to earn th
         SET status = 'active', updated_at = NOW()
         WHERE merchant_id = ${merchant_id} AND campaign_type = 'initial' AND status = 'expired'
       `;
-      await sql`
-        UPDATE "ContractorMerchantAttribution"
-        SET commission_start_date = NOW(), updated_at = NOW()
-        WHERE merchant_id = ${merchant_id} AND commission_start_date IS NULL
-      `;
+      await startCommissionAttribution(sql, merchant_id);
       await notifyIndexNowForMerchant(sql, merchant_id);
 
       return send(res, 200, { success: true });
@@ -11078,11 +11061,7 @@ Working this way is harder and more expensive. The actives still have to earn th
           SET status = 'active', updated_at = NOW()
           WHERE merchant_id = ${merchantId} AND campaign_type = 'initial' AND status = 'expired'
         `;
-        await sql`
-          UPDATE "ContractorMerchantAttribution"
-          SET commission_start_date = NOW(), updated_at = NOW()
-          WHERE merchant_id = ${merchantId} AND commission_start_date IS NULL
-        `;
+        await startCommissionAttribution(sql, merchantId);
         await notifyIndexNowForMerchant(sql, merchantId);
 
         return send(res, 200, { success: true, message: 'Subscription reactivated successfully!' });
@@ -11599,11 +11578,7 @@ Working this way is harder and more expensive. The actives still have to earn th
             SET status = 'active', updated_at = NOW()
             WHERE merchant_id = ${merchantId} AND campaign_type = 'initial' AND status = 'expired'
           `;
-          await sql`
-            UPDATE "ContractorMerchantAttribution"
-            SET commission_start_date = NOW(), updated_at = NOW()
-            WHERE merchant_id = ${merchantId} AND commission_start_date IS NULL
-          `;
+          await startCommissionAttribution(sql, merchantId);
           await notifyIndexNowForMerchant(sql, merchantId);
           console.log(`[Upgrade] Merchant ${merchantId} upgraded in 1-click from '${currentTier}' to '${target_tier}' (${requestedCycle}) — new subscription ${subscription.id}`);
           return send(res, 200, { success: true, upgraded_tier: target_tier, message: `Upgraded to ${target_tier}! Billing starts today.` });
@@ -12128,7 +12103,7 @@ Working this way is harder and more expensive. The actives still have to earn th
         ica_status     TEXT NOT NULL DEFAULT 'not_sent',
         stripe_account_id TEXT,
         stripe_onboarding_status TEXT NOT NULL DEFAULT 'pending',
-        payment_method TEXT NOT NULL DEFAULT 'check',
+        payment_method TEXT NOT NULL DEFAULT 'stripe_connect',
         notes          TEXT,
         created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -12457,7 +12432,7 @@ Working this way is harder and more expensive. The actives still have to earn th
           ${ncData.status || 'inactive'},
           ${ncData.ica_status || 'not_sent'},
           ${ncData.stripe_onboarding_status || 'pending'},
-          ${ncData.payment_method || 'check'},
+          ${ncData.payment_method || 'stripe_connect'},
           ${ncData.notes || null},
           ${ncPasswordHash},
           ${ncEntityType},
@@ -12501,20 +12476,53 @@ Working this way is harder and more expensive. The actives still have to earn th
       // ── GET /api/v1/admin/contractors ─────────────────────────────────
       if (method === 'GET' && url === '/api/v1/admin/contractors') {
         if (!verifyAdminAuth(req)) return send(res, 401, { success: false, error: 'Unauthorized' });
+        const ptYear = getPacificYear();
         const lcList = await sql`
           SELECT c.*, r.commission_rate, r.commission_duration_months, r.retainer_cents, COALESCE(r.signup_bonus_cents, 0)::int AS signup_bonus_cents,
             COUNT(DISTINCT me.id)::int AS attributed_merchants,
             COUNT(DISTINCT CASE WHEN a.commission_start_date IS NOT NULL AND me.id IS NOT NULL THEN a.merchant_id END)::int AS active_attributed,
-            COALESCE(SUM(CASE WHEN p.status='paid' THEN p.total_cents ELSE 0 END)::int, 0) AS total_paid_cents
+            COALESCE(es.commission_ytd_cents, 0)::int AS commission_ytd_cents,
+            COALESCE(es.retainer_ytd_cents, 0)::int AS retainer_ytd_cents,
+            COALESCE(es.bonus_ytd_cents, 0)::int AS bonus_ytd_cents,
+            COALESCE(es.total_ytd_cents, 0)::int AS total_ytd_cents,
+            (SELECT COALESCE(SUM(p.total_cents), 0)::int FROM "ContractorPayout" p WHERE p.contractor_id = c.id AND p.status = 'paid') AS total_paid_cents
           FROM "Contractor" c
           LEFT JOIN "ContractorCompensationRule" r ON r.contractor_id = c.id
           LEFT JOIN "ContractorMerchantAttribution" a ON a.contractor_id = c.id
           LEFT JOIN "Merchant" me ON me.id = a.merchant_id AND me.business_name != '[Deleted]'
-          LEFT JOIN "ContractorPayout" p ON p.contractor_id = c.id
-          GROUP BY c.id, r.commission_rate, r.commission_duration_months, r.retainer_cents, r.signup_bonus_cents
+          LEFT JOIN "ContractorEarningsSummary" es ON es.contractor_id = c.id AND es.year = ${ptYear}
+          GROUP BY c.id, r.commission_rate, r.commission_duration_months, r.retainer_cents, r.signup_bonus_cents,
+                   es.commission_ytd_cents, es.retainer_ytd_cents, es.bonus_ytd_cents, es.total_ytd_cents
           ORDER BY c.created_at DESC
         `;
         return send(res, 200, { success: true, data: lcList });
+      }
+
+      // ── GET /api/v1/admin/contractors/1099-report ─────────────────────
+      // Must appear BEFORE the generic /:id route to avoid ID collision.
+      if (method === 'GET' && url === '/api/v1/admin/contractors/1099-report') {
+        if (!verifyAdminAuth(req)) return send(res, 401, { success: false, error: 'Unauthorized' });
+        const rptYear = parseInt((new URL(req.url || '/', 'http://x')).searchParams.get('year'), 10) || getPacificYear();
+        // IRS & CA FTB Form 1099-NEC threshold: $2,000 (200000 cents) for tax years 2026+, $600 (60000 cents) for <= 2025
+        const thresholdCents = rptYear >= 2026 ? 200000 : 60000;
+        const rptData = await sql`
+          SELECT c.id, c.full_name, c.legal_name, c.email, c.address, c.entity_type,
+            COALESCE(SUM(p.commission_cents)::int, 0) AS total_commission_ytd_cents,
+            COALESCE(SUM(p.retainer_cents)::int, 0) AS total_retainer_ytd_cents,
+            COALESCE(SUM(COALESCE(p.milestone_bonus_cents, 0) + COALESCE(p.retention_bonus_cents, 0) + COALESCE(p.signup_bonus_cents, 0) + COALESCE(p.special_bonus_cents, 0))::int, 0) AS total_bonus_ytd_cents,
+            COALESCE(SUM(p.total_cents)::int, 0) AS total_ytd_cents,
+            COALESCE(SUM(p.total_cents)::int, 0) AS total_paid_cents,
+            (
+              COALESCE(c.entity_type, '') NOT IN ('s_corporation', 'c_corporation')
+              AND COALESCE(SUM(p.total_cents)::int, 0) >= ${thresholdCents}
+            ) AS requires_1099
+          FROM "Contractor" c
+          JOIN "ContractorPayout" p ON p.contractor_id = c.id
+          WHERE p.status = 'paid' AND EXTRACT(YEAR FROM (p.paid_at AT TIME ZONE 'America/Los_Angeles'))::int = ${rptYear}
+          GROUP BY c.id, c.full_name, c.legal_name, c.email, c.address, c.entity_type
+          ORDER BY total_ytd_cents DESC
+        `;
+        return send(res, 200, { success: true, year: rptYear, threshold_cents: thresholdCents, form_type: '1099-NEC', data: rptData });
       }
 
       // ── GET /api/v1/admin/contractors/:id ─────────────────────────────
@@ -12635,37 +12643,10 @@ Working this way is harder and more expensive. The actives still have to earn th
         }
       }
 
-    // ── GET /api/v1/admin/contractors/1099-report ─────────────────────
-    // Must appear BEFORE the generic /:id route to avoid ID collision.
-    if (method === 'GET' && url.startsWith('/api/v1/admin/contractors/1099-report')) {
-      if (!verifyAdminAuth(req)) return send(res, 401, { success: false, error: 'Unauthorized' });
-      const rptYear = parseInt((new URL('http://x' + url)).searchParams.get('year')) || new Date().getFullYear();
-      // IRS & CA FTB Form 1099-NEC threshold: $2,000 (200000 cents) for tax years 2026+, $600 (60000 cents) for <= 2025
-      const thresholdCents = rptYear >= 2026 ? 200000 : 60000;
-      const rptData = await sql`
-        SELECT c.id, c.full_name, c.legal_name, c.email, c.address, c.entity_type,
-          COALESCE(SUM(p.commission_cents)::int, 0) AS total_commission_ytd_cents,
-          COALESCE(SUM(p.retainer_cents)::int, 0) AS total_retainer_ytd_cents,
-          COALESCE(SUM(COALESCE(p.milestone_bonus_cents, 0) + COALESCE(p.retention_bonus_cents, 0) + COALESCE(p.signup_bonus_cents, 0) + COALESCE(p.special_bonus_cents, 0))::int, 0) AS total_bonus_ytd_cents,
-          COALESCE(SUM(p.total_cents)::int, 0) AS total_ytd_cents,
-          COALESCE(SUM(p.total_cents)::int, 0) AS total_paid_cents,
-          (
-            COALESCE(c.entity_type, '') NOT IN ('s_corporation', 'c_corporation')
-            AND COALESCE(SUM(p.total_cents)::int, 0) >= ${thresholdCents}
-          ) AS requires_1099
-        FROM "Contractor" c
-        JOIN "ContractorPayout" p ON p.contractor_id = c.id
-        WHERE p.status = 'paid' AND EXTRACT(YEAR FROM p.paid_at) = ${rptYear}
-        GROUP BY c.id, c.full_name, c.legal_name, c.email, c.address, c.entity_type
-        ORDER BY total_ytd_cents DESC
-      `;
-      return send(res, 200, { success: true, year: rptYear, threshold_cents: thresholdCents, form_type: '1099-NEC', data: rptData });
-    }
-
     // ── GET /api/v1/admin/contractor-payouts ──────────────────────────
-    if (method === 'GET' && url.startsWith('/api/v1/admin/contractor-payouts') && !url.match(/\/(approve|mark-paid|void)$/)) {
+    if (method === 'GET' && url === '/api/v1/admin/contractor-payouts') {
       if (!verifyAdminAuth(req)) return send(res, 401, { success: false, error: 'Unauthorized' });
-      const cpQp = new URL('http://x' + url).searchParams;
+      const cpQp = new URL(req.url || '/', 'http://x').searchParams;
       const cpContId = cpQp.get('contractor_id') || null;
       const cpStatus = cpQp.get('status') || null;
       const cpList = await sql`
@@ -12724,7 +12705,7 @@ Working this way is harder and more expensive. The actives still have to earn th
         `;
         if (!mpPayout[0]) return send(res, 400, { success: false, error: 'Payout not approved or contractor Stripe KYC incomplete.' });
         const mp = mpPayout[0];
-        const mpYear = new Date().getFullYear();
+        const mpYear = getPacificYear();
         const mpBonusCents = mp.milestone_bonus_cents + mp.retention_bonus_cents + (mp.signup_bonus_cents || 0) + mp.special_bonus_cents;
         await sql`
           INSERT INTO "ContractorEarningsSummary" (id, contractor_id, year, commission_ytd_cents, retainer_ytd_cents, bonus_ytd_cents, total_ytd_cents, updated_at)
