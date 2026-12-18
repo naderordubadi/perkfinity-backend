@@ -258,6 +258,7 @@ function requestJson(baseUrl, method, urlPath, { headers = {}, body } = {}) {
     assert.strictEqual(rPub.status, 200);
     assert.strictEqual(rPub.json.data.length, 1);
     const pubMerchant = rPub.json.data[0];
+    assert(pubMerchant.slug && pubMerchant.slug.startsWith('dev-e2e-bonsai-seo-test'), 'Public API must expose permanent slug');
     assert(Array.isArray(pubMerchant.seo_keywords) && pubMerchant.seo_keywords.length >= 3);
 
     const storeHtml = buildStorePageHtml(pubMerchant, [pubMerchant]);
@@ -268,12 +269,99 @@ function requestJson(baseUrl, method, urlPath, { headers = {}, body } = {}) {
     const decodedTitle = (storeHtml.match(/<title>([^<]+)<\/title>/)?.[1] || '').replace(/&amp;/g, '&');
     assert(decodedTitle.length > 10 && decodedTitle.length <= 68, `Expected concise <=68 char <title>, got ${decodedTitle.length}`);
     assert(!/<meta\s+name="keywords"/i.test(storeHtml), 'Store page must not emit <meta name="keywords">');
+    assert(!storeHtml.includes('Services &amp; Specialties'), 'Store page must not render visible 10-chip keyword cloud');
     assert(visHtmlDecoded.includes(pubMerchant.seo_niche_headline), 'Visible <h1>/DOM must include enriched niche headline');
     assert(visHtmlDecoded.toLowerCase().includes(pubMerchant.seo_keywords[0].toLowerCase()), 'Visible HTML must include extracted primary service');
-    console.log('  ✓ E2E-4: Public API projection & SSR store-page HTML confirmed enriched 4-layer live SEO');
+    console.log('  ✓ E2E-4: Public API projection & SSR store-page HTML confirmed clean 4-layer live SEO');
+
+    // E2E-5: Real No-Website Business (Yelp/Maps Grounded Google Search Fallback) + Same-City Slug Disambiguation
+    const rNoWeb = await requestJson(baseUrl, 'POST', '/api/v1/admin/merchants/presetup', {
+      headers: adminHeaders,
+      body: {
+        business_name: 'Juicy Way',
+        business_category: 'Cafes, Bakery & Desserts',
+        welcome_offer_text: '10% Off Smoothies & Fresh Juices',
+        address: '26032 Marguerite Pkwy',
+        city: 'Mission Viejo',
+        state: 'CA',
+        zip: '92692',
+        website: '',
+        review_url: 'https://www.yelp.com/biz/juicy-way-mission-viejo',
+        is_hidden: true
+      }
+    });
+    assert.strictEqual(rNoWeb.status, 200, 'No-website Pre-Setup create failed: ' + rNoWeb.raw);
+    const idNoWeb = rNoWeb.json.data.id;
+    createdMerchantIds.push(idNoWeb);
+
+    const [rowNoWeb] = await sql`
+      SELECT slug, promo_description, seo_niche_headline, seo_summary, seo_keywords, seo_enrichment_status, seo_source_url
+      FROM "Merchant" WHERE id = ${idNoWeb}
+    `;
+    assert.strictEqual(rowNoWeb.seo_enrichment_status, 'enriched', `Expected no-website real store to enrich via Google/Yelp search, got ${rowNoWeb.seo_enrichment_status}`);
+    assert(rowNoWeb.seo_niche_headline && rowNoWeb.seo_niche_headline.length >= 6);
+    assert(Array.isArray(rowNoWeb.seo_keywords) && rowNoWeb.seo_keywords.length >= 3);
+    assert(rowNoWeb.promo_description && rowNoWeb.promo_description.length >= 35, 'Empty bio auto-populated cleanly from verified search');
+    console.log(`  ✓ E2E-5: No-website real Yelp/Maps store enriched via Google Search grounding -> "${rowNoWeb.seo_niche_headline}" | tags: [${rowNoWeb.seo_keywords.slice(0, 4).join(', ')}]`);
+
+    // E2E-6: Multi-location franchise same-city slug disambiguation (irvine, irvine-2)
+    const rSlug1 = await requestJson(baseUrl, 'POST', '/api/v1/admin/merchants/presetup', {
+      headers: adminHeaders,
+      body: {
+        business_name: 'Dev E2E Franchise Cafe',
+        business_category: 'Cafes, Bakery & Desserts',
+        welcome_offer_text: '10% Off',
+        address: '10 Main St',
+        city: 'Mission Viejo',
+        state: 'CA',
+        zip: '92691',
+        website: '',
+        is_hidden: true
+      }
+    });
+    createdMerchantIds.push(rSlug1.json.data.id);
+    const rSlug2 = await requestJson(baseUrl, 'POST', '/api/v1/admin/merchants/presetup', {
+      headers: adminHeaders,
+      body: {
+        business_name: 'Dev E2E Franchise Cafe',
+        business_category: 'Cafes, Bakery & Desserts',
+        welcome_offer_text: '10% Off',
+        address: '20 Spectrum Dr',
+        city: 'Irvine',
+        state: 'CA',
+        zip: '92618',
+        website: '',
+        is_hidden: true
+      }
+    });
+    createdMerchantIds.push(rSlug2.json.data.id);
+    const rSlug3 = await requestJson(baseUrl, 'POST', '/api/v1/admin/merchants/presetup', {
+      headers: adminHeaders,
+      body: {
+        business_name: 'Dev E2E Franchise Cafe',
+        business_category: 'Cafes, Bakery & Desserts',
+        welcome_offer_text: '10% Off',
+        address: '30 Culver Dr',
+        city: 'Irvine',
+        state: 'CA',
+        zip: '92606',
+        website: '',
+        is_hidden: true
+      }
+    });
+    createdMerchantIds.push(rSlug3.json.data.id);
+    assert.strictEqual(rSlug1.json.data.slug, 'dev-e2e-franchise-cafe');
+    assert.strictEqual(rSlug2.json.data.slug, 'dev-e2e-franchise-cafe-irvine');
+    assert.strictEqual(rSlug3.json.data.slug, 'dev-e2e-franchise-cafe-irvine-2');
+    console.log('  ✓ E2E-6: Franchise slug disambiguation verified -> dev-e2e-franchise-cafe, -irvine, -irvine-2');
 
   } finally {
     for (const id of createdMerchantIds) {
+      await sql`DELETE FROM "ContractorMerchantAttribution" WHERE merchant_id = ${id}`.catch(() => {});
+      await sql`DELETE FROM "QrCode" WHERE merchant_id = ${id}`.catch(() => {});
+      await sql`DELETE FROM "Campaign" WHERE merchant_id = ${id}`.catch(() => {});
+      await sql`DELETE FROM "MerchantLocation" WHERE merchant_id = ${id}`.catch(() => {});
+      await sql`DELETE FROM "MerchantUser" WHERE merchant_id = ${id}`.catch(() => {});
       await sql`DELETE FROM "Merchant" WHERE id = ${id}`.catch(() => {});
     }
     server.close();

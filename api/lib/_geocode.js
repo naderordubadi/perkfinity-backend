@@ -72,11 +72,33 @@ async function fetchJsonWithTimeout(url, timeoutMs = 5000) {
   }
 }
 
+function normalizeCityForCompare(raw) {
+  return String(raw || '')
+    .split(',')[0]
+    .toLowerCase()
+    .trim()
+    .replace(/^st\.?\s+/i, 'saint ')
+    .replace(/^ft\.?\s+/i, 'fort ')
+    .replace(/^mt\.?\s+/i, 'mount ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function citiesMatch(expectedCity, candidateValues = []) {
+  const exp = normalizeCityForCompare(expectedCity);
+  if (!exp) return true;
+  const validCandidates = candidateValues
+    .map(normalizeCityForCompare)
+    .filter(Boolean);
+  if (validCandidates.length === 0) return true;
+  return validCandidates.some((c) => c === exp);
+}
+
 async function queryGeoapify(text, expectedState, expectedCity) {
   const apiKey = (process.env.GEOAPIFY_API_KEY || '').trim();
   if (!apiKey) return null;
 
-  const cacheKey = `geoapify:${text.toLowerCase()}`;
+  const cacheKey = `geoapify:${text.toLowerCase()}|${String(expectedState || '').toLowerCase()}|${normalizeCityForCompare(expectedCity)}`;
   if (memoryCache.has(cacheKey)) return memoryCache.get(cacheKey);
 
   const url = `https://api.geoapify.com/v1/geocode/search?text=${encodeURIComponent(text)}&filter=countrycode:us&format=json&limit=1&apiKey=${encodeURIComponent(apiKey)}`;
@@ -97,12 +119,19 @@ async function queryGeoapify(text, expectedState, expectedCity) {
     }
   }
 
-  // If we queried a street address in a known city, ensure it didn't jump across the state
-  if (expectedCity && top.city) {
-    const retCity = String(top.city).toLowerCase();
-    const expCity = expectedCity.toLowerCase();
-    // Allow close metro/suburb matches or exact match; reject if completely different county/region (>50km handled by fallback if result_type is street in wrong city)
-    if (top.result_type === 'street' && retCity !== expCity && (!top.postcode || !text.includes(top.postcode))) {
+  // Strictly ensure street/building/ZIP matches stay inside the merchant's stated city (or matching suburb/neighborhood)
+  if (expectedCity) {
+    const localities = [
+      top.city,
+      top.town,
+      top.village,
+      top.suburb,
+      top.district,
+      top.neighbourhood,
+      top.municipality,
+      top.hamlet,
+    ];
+    if (!citiesMatch(expectedCity, localities)) {
       return null;
     }
   }
@@ -132,6 +161,18 @@ async function queryCensusStreet(street, city, state, zip) {
   const matches = data?.result?.addressMatches;
   if (!ok || !Array.isArray(matches) || matches.length === 0) return null;
 
+  const addrComp = matches[0]?.addressComponents || {};
+  if (state && state.length === 2 && addrComp.state) {
+    if (String(addrComp.state).trim().toUpperCase() !== state) {
+      return null;
+    }
+  }
+  if (city && addrComp.city) {
+    if (!citiesMatch(city, [addrComp.city])) {
+      return null;
+    }
+  }
+
   const coords = matches[0]?.coordinates;
   const lat = Number(coords?.y);
   const lng = Number(coords?.x);
@@ -155,11 +196,15 @@ async function geocodeLocation(input = {}) {
 
     const { presence, cleanStreet, cleanCity, cleanState, cleanZip } = clean;
     const cityAreaQuery = [cleanCity, cleanState, cleanZip].filter(Boolean).join(', ');
+    const cityOnlyQuery = [cleanCity, cleanState].filter(Boolean).join(', ');
 
     // 1. Mobile businesses OR locations without a street address -> geocode strictly City/State/ZIP
     if (presence === 'mobile' || !cleanStreet) {
       if (!cityAreaQuery) return { latitude: null, longitude: null, geocode_precision: null };
-      const cityHit = await queryGeoapify(`${cityAreaQuery}, USA`, cleanState, null);
+      let cityHit = await queryGeoapify(`${cityAreaQuery}, USA`, cleanState, cleanCity || null);
+      if (!cityHit && cleanCity && cleanZip && cityOnlyQuery) {
+        cityHit = await queryGeoapify(`${cityOnlyQuery}, USA`, cleanState, cleanCity);
+      }
       if (cityHit) {
         return {
           latitude: cityHit.latitude,
@@ -172,13 +217,20 @@ async function geocodeLocation(input = {}) {
 
     // 2. Physical / Hybrid businesses with a street address -> try street-level first
     const fullQuery = [cleanStreet, cleanCity, cleanState, cleanZip, 'USA'].filter(Boolean).join(', ');
-    const streetHit = await queryGeoapify(fullQuery, cleanState, cleanCity);
+    let streetHit = await queryGeoapify(fullQuery, cleanState, cleanCity);
+    if (!streetHit && cleanCity && cleanZip) {
+      const streetCityQuery = [cleanStreet, cleanCity, cleanState, 'USA'].filter(Boolean).join(', ');
+      streetHit = await queryGeoapify(streetCityQuery, cleanState, cleanCity);
+    }
     if (streetHit && (streetHit.geocode_precision === 'rooftop' || streetHit.geocode_precision === 'street')) {
       return streetHit;
     }
 
     // 3. Fallback to U.S. Census Bureau Geocoder for U.S. street addresses (e.g. if Geoapify quota/network fails or only returned city)
-    const censusHit = await queryCensusStreet(cleanStreet, cleanCity, cleanState, cleanZip);
+    let censusHit = await queryCensusStreet(cleanStreet, cleanCity, cleanState, cleanZip);
+    if (!censusHit && cleanCity && cleanZip) {
+      censusHit = await queryCensusStreet(cleanStreet, cleanCity, cleanState, '');
+    }
     if (censusHit) {
       return censusHit;
     }
@@ -188,9 +240,12 @@ async function geocodeLocation(input = {}) {
       return streetHit;
     }
 
-    // 5. Final fallback: City / State / ZIP centroid so a valid city with a synthetic/new-build street still pins to its city
+    // 5. Final fallback: City / State / ZIP centroid (falling back to City / State if ZIP belongs to a different city)
     if (cityAreaQuery) {
-      const cityFallback = await queryGeoapify(`${cityAreaQuery}, USA`, cleanState, null);
+      let cityFallback = await queryGeoapify(`${cityAreaQuery}, USA`, cleanState, cleanCity || null);
+      if (!cityFallback && cleanCity && cleanZip && cityOnlyQuery) {
+        cityFallback = await queryGeoapify(`${cityOnlyQuery}, USA`, cleanState, cleanCity);
+      }
       if (cityFallback) {
         return {
           latitude: cityFallback.latitude,

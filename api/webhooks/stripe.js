@@ -18,6 +18,7 @@ const Stripe = require('stripe');
 const { neon } = require('@neondatabase/serverless');
 const { extractInvoiceTaxSplit } = require('../lib/_stripe-tax');
 const { getPacificYear, startCommissionAttribution } = require('../lib/_contractor-attribution');
+const { notifyIndexNowForMerchant } = require('../lib/_merchant-slug');
 
 function resolveStripeSubscriptionPeriodEnd(sub, billingCycle = 'monthly') {
   const rawSec = Number(sub?.current_period_end || sub?.items?.data?.[0]?.current_period_end || 0);
@@ -142,9 +143,12 @@ module.exports = async (req, res) => {
             } else if (sponsorTier === 'web') {
               updateSql = sql`UPDATE "Merchant" SET is_web_sponsored = true, web_sponsored_until = ${cpe}, stripe_web_sponsor_subscription_id = ${subscriptionId} WHERE id = ${merchantId}`;
             } else if (sponsorTier === 'fullpage') {
-              updateSql = sql`UPDATE "Merchant" SET is_fullpage_sponsored = true, fullpage_sponsored_until = ${cpe}, stripe_fullpage_sponsor_subscription_id = ${subscriptionId} WHERE id = ${merchantId}`;
+              updateSql = sql`UPDATE "Merchant" SET is_fullpage_sponsored = true, fullpage_sponsored_until = ${cpe}, stripe_fullpage_sponsor_subscription_id = ${subscriptionId}, updated_at = NOW() WHERE id = ${merchantId}`;
             }
             if (updateSql) await updateSql;
+            if (sponsorTier === 'fullpage') {
+              await notifyIndexNowForMerchant(sql, merchantId);
+            }
             console.log(`[Stripe] Merchant ${merchantId} purchased sponsorship (${sponsorTier}) via checkout`);
           } else {
             const [subMerch] = await sql`SELECT subscription_tier, billing_cycle FROM "Merchant" WHERE id = ${merchantId} LIMIT 1`;
@@ -220,6 +224,7 @@ module.exports = async (req, res) => {
               WHERE merchant_id = ${merchantId} AND campaign_type = 'initial' AND status = 'expired'
             `;
             await startCommissionAttribution(sql, merchantId);
+            await notifyIndexNowForMerchant(sql, merchantId);
             console.log(`[Stripe] Merchant ${merchantId} upgraded to ${toTier || 'active plan'} via checkout`);
           }
         } else if (session.mode === 'payment' && session.metadata?.billing_cycle === 'lifetime') {
@@ -257,6 +262,7 @@ module.exports = async (req, res) => {
             SET status = 'active', updated_at = NOW()
             WHERE merchant_id = ${merchantId} AND campaign_type = 'initial' AND status = 'expired'
           `;
+          await notifyIndexNowForMerchant(sql, merchantId);
 
           // Record the one-time POUF payment in the Invoice table (pre-tax subtotal stored in amount_cents & subtotal_cents)
           const poufTaxSplit = extractInvoiceTaxSplit(session);
@@ -355,7 +361,7 @@ module.exports = async (req, res) => {
 
         // Find the merchant by stripe_customer_id
         const [merchant] = await sql`
-          SELECT id, business_name, billing_status, account_blocked, stripe_subscription_id,
+          SELECT id, business_name, billing_status, account_blocked, is_hidden, stripe_subscription_id,
                  stripe_bundle_sponsor_subscription_id, stripe_app_sponsor_subscription_id,
                  stripe_web_sponsor_subscription_id, stripe_fullpage_sponsor_subscription_id,
                  billing_cycle, subscription_tier
@@ -434,11 +440,12 @@ module.exports = async (req, res) => {
             } else if (sponsorTier === 'web') {
               updateSql = sql`UPDATE "Merchant" SET is_web_sponsored = true, web_sponsored_until = ${currentPeriodEnd}, stripe_web_sponsor_subscription_id = COALESCE(stripe_web_sponsor_subscription_id, ${activeSubId}) WHERE id = ${merchant.id}`;
             } else if (sponsorTier === 'fullpage') {
-              updateSql = sql`UPDATE "Merchant" SET is_fullpage_sponsored = true, fullpage_sponsored_until = ${currentPeriodEnd}, stripe_fullpage_sponsor_subscription_id = COALESCE(stripe_fullpage_sponsor_subscription_id, ${activeSubId}) WHERE id = ${merchant.id}`;
+              updateSql = sql`UPDATE "Merchant" SET is_fullpage_sponsored = true, fullpage_sponsored_until = ${currentPeriodEnd}, stripe_fullpage_sponsor_subscription_id = COALESCE(stripe_fullpage_sponsor_subscription_id, ${activeSubId}), updated_at = NOW() WHERE id = ${merchant.id}`;
             }
             if (updateSql) await updateSql;
             console.log(`[Stripe] Sponsorship invoice paid for merchant ${merchant.id}, tier: ${sponsorTier}`);
           } else {
+            const wasHiddenOrBlocked = Boolean(merchant.account_blocked || merchant.is_hidden);
             if (merchant.billing_cycle !== 'lifetime' && merchant.subscription_tier !== 'free_for_life') {
               await sql`
                 UPDATE "Merchant"
@@ -458,6 +465,9 @@ module.exports = async (req, res) => {
                 SET status = 'active', updated_at = NOW()
                 WHERE merchant_id = ${merchant.id} AND campaign_type = 'initial' AND status = 'expired'
               `;
+              if (wasHiddenOrBlocked) {
+                await notifyIndexNowForMerchant(sql, merchant.id);
+              }
             }
             console.log(`[Stripe] Merchant ${merchant.id} invoice succeeded. Active until ${currentPeriodEnd}`);
           }
@@ -697,6 +707,7 @@ module.exports = async (req, res) => {
             WHERE id = ${merchant.id}
           `;
           console.log(`[Stripe] Merchant ${merchant.id} (${merchant.business_name}) — fullpage sponsor subscription deleted`);
+          await notifyIndexNowForMerchant(sql, merchant.id);
         } else if (merchant.stripe_subscription_id && merchant.stripe_subscription_id === subscriptionId) {
           // ═══ FULL BLOCK (strictly when primary platform subscription matches) ═══
           await sql`
@@ -710,6 +721,7 @@ module.exports = async (req, res) => {
             WHERE id = ${merchant.id}
           `;
           await sql`UPDATE "Campaign" SET status = 'expired', updated_at = NOW() WHERE merchant_id = ${merchant.id} AND status = 'active'`;
+          await notifyIndexNowForMerchant(sql, merchant.id, { allowHidden: true });
 
           console.error(`[Stripe] 🚫 FULL BLOCK: Merchant ${merchant.id} (${merchant.business_name}) — main subscription deleted, campaigns deactivated`);
         } else {

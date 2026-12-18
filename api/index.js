@@ -11,7 +11,12 @@ const SibApiV3Sdk = require('sib-api-v3-sdk');
 const Stripe = require('stripe');
 const cheerio = require('cheerio');
 const { geocodeLocation, shouldRegeocodeLocation } = require('./lib/_geocode');
-const { enrichMerchantSeo, normalizeMerchantWebsite } = require('./_seo-enrichment');
+const { enrichMerchantSeo, normalizeMerchantWebsite, buildEnrichmentSourceKey } = require('./_seo-enrichment');
+const {
+  slugifySeo,
+  ensureMerchantSlug,
+  notifyIndexNowForMerchant
+} = require('./lib/_merchant-slug');
 const {
   SAAS_TAX_CODE,
   isStripeAutoTaxEnabled,
@@ -167,68 +172,8 @@ function generateWelcomePromoCode(businessName) {
 }
 
 // ── IndexNow Automatic Search Notification ───────────────────
-const INDEXNOW_KEY = '4f8b2e9c7a1d6035b8e4c2a9f1d7063e';
-const INDEXNOW_KEY_LOCATION = `https://www.perkfinity.net/${INDEXNOW_KEY}.txt`;
-
 function slugifyForSeo(text) {
-  if (!text) return '';
-  return String(text).toLowerCase().trim()
-    .replace(/['’]/g, '')
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-}
-
-async function notifyIndexNowForMerchant(sql, merchantId, opts = {}) {
-  if (!merchantId) return;
-  if (process.env.NODE_ENV === 'test' || process.env.DISABLE_INDEXNOW === 'true') return;
-  if (!process.env.VERCEL && process.env.NODE_ENV !== 'production') return;
-
-  try {
-    const [m] = await sql`
-      SELECT m.business_name, m.business_presence, m.is_hidden, m.account_blocked, m.application_status, l.city
-      FROM "Merchant" m
-      LEFT JOIN "MerchantLocation" l ON l.merchant_id = m.id AND l.is_active = true
-      WHERE m.id = ${merchantId}
-      LIMIT 1
-    `;
-    if (!m || !m.business_name || m.business_name === '[Deleted]') return;
-    if (!opts.allowHidden && (m.is_hidden || m.account_blocked || (m.application_status && m.application_status !== 'approved'))) {
-      return;
-    }
-
-    const storeSlug = slugifyForSeo(m.business_name);
-    if (!storeSlug) return;
-
-    const urlList = [`https://www.perkfinity.net/store/${storeSlug}`];
-    const isOnlineOnly = m.business_presence === 'online';
-    if (!isOnlineOnly) {
-      urlList.push('https://www.perkfinity.net/localperks');
-      urlList.push('https://www.perkfinity.net/deals/orange-county');
-      urlList.push('https://www.perkfinity.net/merchants/orange-county');
-      const citySlug = slugifyForSeo(m.city);
-      if (citySlug && citySlug !== 'orange-county' && !citySlug.endsWith('-county')) {
-        urlList.push(`https://www.perkfinity.net/deals/${citySlug}`);
-        urlList.push(`https://www.perkfinity.net/merchants/${citySlug}`);
-      }
-    }
-    if (isOnlineOnly || m.business_presence === 'hybrid') {
-      urlList.push('https://www.perkfinity.net/codes');
-    }
-
-    await fetch('https://api.indexnow.org/indexnow', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json; charset=utf-8' },
-      body: JSON.stringify({
-        host: 'www.perkfinity.net',
-        key: INDEXNOW_KEY,
-        keyLocation: INDEXNOW_KEY_LOCATION,
-        urlList: [...new Set(urlList)]
-      }),
-      signal: AbortSignal.timeout(1500)
-    });
-  } catch (err) {
-    console.warn('[IndexNow] Non-fatal ping warning:', err && err.message ? err.message : err);
-  }
+  return slugifySeo(text);
 }
 
 // ── Stripe price ID maps ─────────────────────────────────────
@@ -1004,6 +949,8 @@ module.exports = async function handler(req, res) {
         `;
       }
 
+      await ensureMerchantSlug(sql, merchant.id);
+
       // Insert welcome campaign — end_at = NULL (infinite) for ALL presence types
       await sql`
         INSERT INTO "Campaign" (id, merchant_id, title, discount_percentage, status, campaign_type, start_at, end_at, created_at, updated_at)
@@ -1182,6 +1129,8 @@ module.exports = async function handler(req, res) {
           VALUES (gen_random_uuid()::text, ${merchant.id}, NULL, '', NULL, NULL, NULL, 'US', true, ${now})
         `;
       }
+
+      await ensureMerchantSlug(sql, merchant.id);
 
       // Initial welcome campaign — use auto-generated HELLO code as the promo for both Online and Hybrid
       const campaignPromo = welcomePromoCode;
@@ -1377,6 +1326,8 @@ module.exports = async function handler(req, res) {
           VALUES (gen_random_uuid()::text, ${merchant.id}, NULL, '', NULL, NULL, NULL, 'US', true, ${now})`;
       }
 
+      await ensureMerchantSlug(sql, merchant.id);
+
       await sql`INSERT INTO "Campaign" (id, merchant_id, title, discount_percentage, status, campaign_type, promo_code, start_at, end_at, created_at, updated_at)
         VALUES (gen_random_uuid()::text, ${merchant.id}, ${data.welcome_offer_text || 'Welcome Perk'}, 10, 'active', 'initial', ${welcomePromoCode}, ${now}, NULL, ${now}, ${now})`;
 
@@ -1495,6 +1446,8 @@ module.exports = async function handler(req, res) {
         await sql`UPDATE "Campaign" SET title = ${data.welcome_offer_text}, updated_at = NOW()
           WHERE merchant_id = ${merchantId} AND campaign_type = 'initial'`;
       }
+
+      await ensureMerchantSlug(sql, merchantId, { forceRecalculate: Boolean(data.name) });
 
       // Confirmation email to merchant
       try {
@@ -1944,6 +1897,8 @@ module.exports = async function handler(req, res) {
       await sql`ALTER TABLE "Merchant" ADD COLUMN IF NOT EXISTS "billing_city" TEXT DEFAULT NULL`;
       await sql`ALTER TABLE "Merchant" ADD COLUMN IF NOT EXISTS "billing_state" TEXT DEFAULT NULL`;
       await sql`ALTER TABLE "Merchant" ADD COLUMN IF NOT EXISTS "billing_postal_code" TEXT DEFAULT NULL`;
+      await sql`ALTER TABLE "Merchant" ADD COLUMN IF NOT EXISTS "slug" TEXT DEFAULT NULL`;
+      await sql`CREATE UNIQUE INDEX IF NOT EXISTS "Merchant_slug_key" ON "Merchant"("slug")`;
 
       // Retroactive: backfill Merchant.welcome_offer_text from active welcome/initial campaigns if null
       await sql`
@@ -2215,6 +2170,40 @@ Working this way is harder and more expensive. The actives still have to earn th
       return send(res, 200, { success: true, zip, count: formattedMerchants.length, data: formattedMerchants });
     }
 
+    // ── GET /api/v1/public/city-counts — lightweight (<1 KB) State -> City directory summary for /locations ──
+    if (method === 'GET' && url.startsWith('/api/v1/public/city-counts')) {
+      const rows = await sql`
+        SELECT
+          TRIM(SPLIT_PART(l.city, ',', 1)) AS city,
+          UPPER(TRIM(COALESCE(NULLIF(l.state, ''), 'CA'))) AS state,
+          COUNT(*)::int AS count,
+          MAX(m.updated_at) AS lastmod
+        FROM "Merchant" m
+        JOIN "MerchantLocation" l ON l.merchant_id = m.id AND l.is_active = true
+        WHERE m.business_presence IN ('physical', 'mobile', 'hybrid')
+          AND m.account_blocked = false
+          AND (m.application_status IS NULL OR m.application_status = 'approved')
+          AND m.business_name != '[Deleted]'
+          AND m.is_hidden = false
+          AND COALESCE(TRIM(SPLIT_PART(l.city, ',', 1)), '') != ''
+        GROUP BY TRIM(SPLIT_PART(l.city, ',', 1)), UPPER(TRIM(COALESCE(NULLIF(l.state, ''), 'CA')))
+        ORDER BY UPPER(TRIM(COALESCE(NULLIF(l.state, ''), 'CA'))) ASC, TRIM(SPLIT_PART(l.city, ',', 1)) ASC
+      `;
+      const cities = rows
+        .map(r => ({
+          city: r.city,
+          state: r.state || 'CA',
+          slug: slugifySeo(r.city),
+          count: Number(r.count || 0),
+          lastmod: r.lastmod || null
+        }))
+        .filter(r => r.slug && !r.slug.endsWith('-county') && r.count > 0);
+
+      res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=300, stale-while-revalidate=3600');
+      res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=300, stale-while-revalidate=3600');
+      return send(res, 200, { success: true, count: cities.length, data: cities });
+    }
+
     // ── GET /api/v1/public/online-merchants — for /codes page ─────
     if (method === 'GET' && url.startsWith('/api/v1/public/online-merchants')) {
       const qs = (req.url || '').split('?')[1] || '';
@@ -2224,7 +2213,7 @@ Working this way is harder and more expensive. The actives still have to earn th
       let merchants;
       if (category && category !== 'all') {
         merchants = await sql`
-          SELECT m.id, m.business_name, m.updated_at,
+          SELECT m.id, m.slug, m.business_name, m.updated_at,
                  CASE
                    WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
                    WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
@@ -2264,7 +2253,7 @@ Working this way is harder and more expensive. The actives still have to earn th
         `;
       } else {
         merchants = await sql`
-          SELECT m.id, m.business_name, m.updated_at,
+          SELECT m.id, m.slug, m.business_name, m.updated_at,
                  CASE
                    WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
                    WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
@@ -2315,8 +2304,9 @@ Working this way is harder and more expensive. The actives still have to earn th
       const params = new URLSearchParams(qs);
       const idParam = (params.get('id') || '').trim();
       const slugParam = (params.get('slug') || '').trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
+      const citySlugParam = (params.get('city_slug') || '').trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
       const q = (params.get('q') || '').trim();
-      const cities = params.getAll('city').map(c => c.trim().toLowerCase()).filter(Boolean);
+      const cities = params.getAll('city').map(c => c.split(',')[0].trim().toLowerCase()).filter(Boolean);
       const zips = params.getAll('zip').map(z => z.trim()).filter(Boolean);
 
       // postgres.js does not support composing fragments dynamically.
@@ -2327,7 +2317,7 @@ Working this way is harder and more expensive. The actives still have to earn th
       if (idParam) {
         // Fast 1-row lookup for /store/:slug client-side hydration check (~1.2 KB transfer)
         merchants = await sql`
-          SELECT m.id,m.business_name,m.updated_at,
+          SELECT m.id,m.slug,m.business_name,m.updated_at,
                  CASE
                    WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
                    WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
@@ -2364,9 +2354,9 @@ Working this way is harder and more expensive. The actives still have to earn th
             AND m.is_hidden = false
           LIMIT 1`;
       } else if (slugParam) {
-        // Targeted SSR lookup for /store/:slug: fetches the matched store + up to 4 nearby stores (~6 KB transfer)
-        const targetRows = await sql`
-          SELECT m.id,m.business_name,m.updated_at,
+        // Targeted SSR lookup for /store/:slug: O(1) indexed lookup on m.slug first, with legacy business_name fallback
+        let targetRows = await sql`
+          SELECT m.id,m.slug,m.business_name,m.updated_at,
                  CASE
                    WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
                    WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
@@ -2396,46 +2386,109 @@ Working this way is harder and more expensive. The actives still have to earn th
                  l.city,l.state,l.postal_code,l.latitude,l.longitude,l.geocode_precision,
                  (SELECT q2.public_code FROM "QrCode" q2 WHERE q2.merchant_id=m.id AND q2.status='active' LIMIT 1) AS qr_public_code
           FROM "Merchant" m LEFT JOIN "MerchantLocation" l ON l.merchant_id=m.id AND l.is_active=true
-          WHERE m.business_presence IN ('physical','mobile','hybrid','online') AND m.account_blocked=false
+          WHERE m.slug = ${slugParam}
+            AND m.business_presence IN ('physical','mobile','hybrid','online') AND m.account_blocked=false
             AND (m.application_status IS NULL OR m.application_status = 'approved')
             AND m.business_name != '[Deleted]'
             AND m.is_hidden = false
-            AND (
-              TRIM(BOTH '-' FROM REGEXP_REPLACE(LOWER(REGEXP_REPLACE(m.business_name, '[''’]', '', 'g')), '[^a-z0-9]+', '-', 'g')) = ${slugParam}
-              OR TRIM(BOTH '-' FROM REGEXP_REPLACE(LOWER(REGEXP_REPLACE(m.business_name, '[''’]', '', 'g')), '[^a-z0-9]+', '-', 'g')) LIKE ${slugParam + '%'}
-            )
-          ORDER BY LENGTH(m.business_name) ASC
           LIMIT 1`;
 
-        if (targetRows.length > 0) {
-          const primary = targetRows[0];
-          const primaryCity = (primary.city || '').trim().toLowerCase();
-          const nearbyRows = await sql`
-            SELECT m.id,m.business_name,m.updated_at,
+        if (targetRows.length === 0) {
+          targetRows = await sql`
+            SELECT m.id,m.slug,m.business_name,m.updated_at,
                    CASE
                      WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
                      WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
                      WHEN m.logo_url LIKE 'https://%' THEN m.logo_url
                      ELSE '__custom__'
                    END AS logo_url,
+                   CASE
+                     WHEN m.cover_photo_url IS NULL OR m.cover_photo_url = '' THEN NULL
+                     WHEN m.cover_photo_url LIKE 'http://%' THEN REPLACE(m.cover_photo_url, 'http://', 'https://')
+                     WHEN m.cover_photo_url LIKE 'https://%' THEN m.cover_photo_url
+                     ELSE '__custom__'
+                   END AS cover_photo_url,
                    m.business_presence,m.business_category,
+                   m.is_fullpage_sponsored,m.fullpage_sponsored_until,
+                   CASE
+                     WHEN m.promo_banner_url IS NULL OR m.promo_banner_url = '' THEN NULL
+                     WHEN m.promo_banner_url LIKE 'http://%' THEN REPLACE(m.promo_banner_url, 'http://', 'https://')
+                     WHEN m.promo_banner_url LIKE 'https://%' THEN m.promo_banner_url
+                     ELSE '__custom__'
+                   END AS promo_banner_url,
+                   m.promo_description,
+                   m.seo_niche_headline,m.seo_summary,m.seo_keywords,
+                   m.rating_score,m.rating_count,m.rating_platform,m.website,m.order_url,m.review_url,m.public_phone,m.public_email,
                    COALESCE(m.welcome_offer_text,(SELECT c.title FROM "Campaign" c WHERE c.merchant_id=m.id AND c.status='active' AND c.campaign_type='initial' ORDER BY c.created_at ASC LIMIT 1)) AS welcome_offer_text,
-                   l.id AS location_id,l.city,l.state,l.postal_code,l.latitude,l.longitude,l.geocode_precision
+                   l.id AS location_id,
+                   CASE WHEN m.business_presence = 'mobile' THEN NULL ELSE l.address END AS address,
+                   l.city,l.state,l.postal_code,l.latitude,l.longitude,l.geocode_precision,
+                   (SELECT q2.public_code FROM "QrCode" q2 WHERE q2.merchant_id=m.id AND q2.status='active' LIMIT 1) AS qr_public_code
             FROM "Merchant" m LEFT JOIN "MerchantLocation" l ON l.merchant_id=m.id AND l.is_active=true
-            WHERE m.id != ${primary.id}
-              AND m.business_presence IN ('physical','mobile','hybrid') AND m.account_blocked=false
+            WHERE m.business_presence IN ('physical','mobile','hybrid','online') AND m.account_blocked=false
               AND (m.application_status IS NULL OR m.application_status = 'approved')
               AND m.business_name != '[Deleted]'
               AND m.is_hidden = false
-            ORDER BY CASE WHEN LOWER(COALESCE(l.city, '')) = ${primaryCity} THEN 0 ELSE 1 END, RANDOM()
-            LIMIT 4`;
+              AND (
+                m.slug LIKE ${slugParam + '%'}
+                OR TRIM(BOTH '-' FROM REGEXP_REPLACE(LOWER(REGEXP_REPLACE(m.business_name, '[''’]', '', 'g')), '[^a-z0-9]+', '-', 'g')) = ${slugParam}
+                OR TRIM(BOTH '-' FROM REGEXP_REPLACE(LOWER(REGEXP_REPLACE(m.business_name, '[''’]', '', 'g')), '[^a-z0-9]+', '-', 'g')) LIKE ${slugParam + '%'}
+              )
+            ORDER BY LENGTH(COALESCE(m.slug, m.business_name)) ASC
+            LIMIT 1`;
+        }
+
+        if (targetRows.length > 0) {
+          const primary = targetRows[0];
+          const primaryCity = (primary.city || '').split(',')[0].trim().toLowerCase();
+          const isOnlinePrimary = primary.business_presence === 'online' && !primaryCity;
+          const nearbyRows = isOnlinePrimary
+            ? await sql`
+                SELECT m.id,m.slug,m.business_name,m.updated_at,
+                       CASE
+                         WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
+                         WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
+                         WHEN m.logo_url LIKE 'https://%' THEN m.logo_url
+                         ELSE '__custom__'
+                       END AS logo_url,
+                       m.business_presence,m.business_category,
+                       COALESCE(m.welcome_offer_text,(SELECT c.title FROM "Campaign" c WHERE c.merchant_id=m.id AND c.status='active' AND c.campaign_type='initial' ORDER BY c.created_at ASC LIMIT 1)) AS welcome_offer_text,
+                       l.id AS location_id,l.city,l.state,l.postal_code,l.latitude,l.longitude,l.geocode_precision
+                FROM "Merchant" m LEFT JOIN "MerchantLocation" l ON l.merchant_id=m.id AND l.is_active=true
+                WHERE m.id != ${primary.id}
+                  AND m.business_presence IN ('online','hybrid') AND m.account_blocked=false
+                  AND (m.application_status IS NULL OR m.application_status = 'approved')
+                  AND m.business_name != '[Deleted]'
+                  AND m.is_hidden = false
+                ORDER BY CASE WHEN m.business_presence = 'online' THEN 0 ELSE 1 END, RANDOM()
+                LIMIT 4`
+            : await sql`
+                SELECT m.id,m.slug,m.business_name,m.updated_at,
+                       CASE
+                         WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
+                         WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
+                         WHEN m.logo_url LIKE 'https://%' THEN m.logo_url
+                         ELSE '__custom__'
+                       END AS logo_url,
+                       m.business_presence,m.business_category,
+                       COALESCE(m.welcome_offer_text,(SELECT c.title FROM "Campaign" c WHERE c.merchant_id=m.id AND c.status='active' AND c.campaign_type='initial' ORDER BY c.created_at ASC LIMIT 1)) AS welcome_offer_text,
+                       l.id AS location_id,l.city,l.state,l.postal_code,l.latitude,l.longitude,l.geocode_precision
+                FROM "Merchant" m LEFT JOIN "MerchantLocation" l ON l.merchant_id=m.id AND l.is_active=true
+                WHERE m.id != ${primary.id}
+                  AND m.business_presence IN ('physical','mobile','hybrid') AND m.account_blocked=false
+                  AND (m.application_status IS NULL OR m.application_status = 'approved')
+                  AND m.business_name != '[Deleted]'
+                  AND m.is_hidden = false
+                ORDER BY CASE WHEN LOWER(TRIM(SPLIT_PART(COALESCE(l.city, ''), ',', 1))) = ${primaryCity} THEN 0 ELSE 1 END, RANDOM()
+                LIMIT 4`;
           merchants = [primary, ...nearbyRows];
         } else {
           merchants = [];
         }
-      } else if (q && cities.length > 0 && zips.length > 0) {
+      } else if (citySlugParam) {
+        // City-scoped SSR lookup for /deals/:city (~4-15 KB transfer instead of full nationwide feed)
         merchants = await sql`
-          SELECT m.id,m.business_name,m.updated_at,
+          SELECT m.id,m.slug,m.business_name,m.updated_at,
                  CASE
                    WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
                    WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
@@ -2469,11 +2522,49 @@ Working this way is harder and more expensive. The actives still have to earn th
             AND (m.application_status IS NULL OR m.application_status = 'approved')
             AND m.business_name != '[Deleted]'
             AND m.is_hidden = false
-            AND m.business_name ILIKE ${like} AND LOWER(l.city)=ANY(${cities}) AND l.postal_code=ANY(${zips})
+            AND TRIM(BOTH '-' FROM REGEXP_REPLACE(LOWER(REGEXP_REPLACE(SPLIT_PART(COALESCE(l.city, ''), ',', 1), '[''’]', '', 'g')), '[^a-z0-9]+', '-', 'g')) = ${citySlugParam}
+          ORDER BY LOWER(m.business_name) ASC LIMIT 500`;
+      } else if (q && cities.length > 0 && zips.length > 0) {
+        merchants = await sql`
+          SELECT m.id,m.slug,m.business_name,m.updated_at,
+                 CASE
+                   WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
+                   WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
+                   WHEN m.logo_url LIKE 'https://%' THEN m.logo_url
+                   ELSE '__custom__'
+                 END AS logo_url,
+                 CASE
+                   WHEN m.cover_photo_url IS NULL OR m.cover_photo_url = '' THEN NULL
+                   WHEN m.cover_photo_url LIKE 'http://%' THEN REPLACE(m.cover_photo_url, 'http://', 'https://')
+                   WHEN m.cover_photo_url LIKE 'https://%' THEN m.cover_photo_url
+                   ELSE '__custom__'
+                 END AS cover_photo_url,
+                 m.business_presence,m.business_category,
+                 m.is_fullpage_sponsored,m.fullpage_sponsored_until,
+                 CASE
+                   WHEN m.promo_banner_url IS NULL OR m.promo_banner_url = '' THEN NULL
+                   WHEN m.promo_banner_url LIKE 'http://%' THEN REPLACE(m.promo_banner_url, 'http://', 'https://')
+                   WHEN m.promo_banner_url LIKE 'https://%' THEN m.promo_banner_url
+                   ELSE '__custom__'
+                 END AS promo_banner_url,
+                 m.promo_description,
+                 m.seo_niche_headline,m.seo_summary,m.seo_keywords,
+                 m.rating_score,m.rating_count,m.rating_platform,m.website,m.order_url,m.review_url,m.public_phone,m.public_email,
+                 COALESCE(m.welcome_offer_text,(SELECT c.title FROM "Campaign" c WHERE c.merchant_id=m.id AND c.status='active' AND c.campaign_type='initial' ORDER BY c.created_at ASC LIMIT 1)) AS welcome_offer_text,
+                 l.id AS location_id,
+                 CASE WHEN m.business_presence = 'mobile' THEN NULL ELSE l.address END AS address,
+                 l.city,l.state,l.postal_code,l.latitude,l.longitude,l.geocode_precision,
+                 (SELECT q2.public_code FROM "QrCode" q2 WHERE q2.merchant_id=m.id AND q2.status='active' LIMIT 1) AS qr_public_code
+          FROM "Merchant" m LEFT JOIN "MerchantLocation" l ON l.merchant_id=m.id AND l.is_active=true
+          WHERE m.business_presence IN ('physical','mobile','hybrid') AND m.account_blocked=false
+            AND (m.application_status IS NULL OR m.application_status = 'approved')
+            AND m.business_name != '[Deleted]'
+            AND m.is_hidden = false
+            AND m.business_name ILIKE ${like} AND LOWER(TRIM(SPLIT_PART(COALESCE(l.city, ''), ',', 1)))=ANY(${cities}) AND l.postal_code=ANY(${zips})
           ORDER BY LOWER(m.business_name) ASC LIMIT 2000`;
       } else if (q && cities.length > 0) {
         merchants = await sql`
-          SELECT m.id,m.business_name,m.updated_at,
+          SELECT m.id,m.slug,m.business_name,m.updated_at,
                  CASE
                    WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
                    WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
@@ -2507,11 +2598,11 @@ Working this way is harder and more expensive. The actives still have to earn th
             AND (m.application_status IS NULL OR m.application_status = 'approved')
             AND m.business_name != '[Deleted]'
             AND m.is_hidden = false
-            AND m.business_name ILIKE ${like} AND LOWER(l.city)=ANY(${cities})
+            AND m.business_name ILIKE ${like} AND LOWER(TRIM(SPLIT_PART(COALESCE(l.city, ''), ',', 1)))=ANY(${cities})
           ORDER BY LOWER(m.business_name) ASC LIMIT 2000`;
       } else if (q && zips.length > 0) {
         merchants = await sql`
-          SELECT m.id,m.business_name,m.updated_at,
+          SELECT m.id,m.slug,m.business_name,m.updated_at,
                  CASE
                    WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
                    WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
@@ -2549,7 +2640,7 @@ Working this way is harder and more expensive. The actives still have to earn th
           ORDER BY LOWER(m.business_name) ASC LIMIT 2000`;
       } else if (cities.length > 0 && zips.length > 0) {
         merchants = await sql`
-          SELECT m.id,m.business_name,m.updated_at,
+          SELECT m.id,m.slug,m.business_name,m.updated_at,
                  CASE
                    WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
                    WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
@@ -2583,11 +2674,11 @@ Working this way is harder and more expensive. The actives still have to earn th
             AND (m.application_status IS NULL OR m.application_status = 'approved')
             AND m.business_name != '[Deleted]'
             AND m.is_hidden = false
-            AND LOWER(l.city)=ANY(${cities}) AND l.postal_code=ANY(${zips})
+            AND LOWER(TRIM(SPLIT_PART(COALESCE(l.city, ''), ',', 1)))=ANY(${cities}) AND l.postal_code=ANY(${zips})
           ORDER BY LOWER(m.business_name) ASC LIMIT 2000`;
       } else if (q) {
         merchants = await sql`
-          SELECT m.id,m.business_name,m.updated_at,
+          SELECT m.id,m.slug,m.business_name,m.updated_at,
                  CASE
                    WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
                    WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
@@ -2625,7 +2716,7 @@ Working this way is harder and more expensive. The actives still have to earn th
           ORDER BY LOWER(m.business_name) ASC LIMIT 2000`;
       } else if (cities.length > 0) {
         merchants = await sql`
-          SELECT m.id,m.business_name,m.updated_at,
+          SELECT m.id,m.slug,m.business_name,m.updated_at,
                  CASE
                    WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
                    WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
@@ -2659,11 +2750,11 @@ Working this way is harder and more expensive. The actives still have to earn th
             AND (m.application_status IS NULL OR m.application_status = 'approved')
             AND m.business_name != '[Deleted]'
             AND m.is_hidden = false
-            AND LOWER(l.city)=ANY(${cities})
+            AND LOWER(TRIM(SPLIT_PART(COALESCE(l.city, ''), ',', 1)))=ANY(${cities})
           ORDER BY LOWER(m.business_name) ASC LIMIT 2000`;
       } else if (zips.length > 0) {
         merchants = await sql`
-          SELECT m.id,m.business_name,m.updated_at,
+          SELECT m.id,m.slug,m.business_name,m.updated_at,
                  CASE
                    WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
                    WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
@@ -2702,7 +2793,7 @@ Working this way is harder and more expensive. The actives still have to earn th
       } else {
         // No filters — return all local/mobile merchants
         merchants = await sql`
-          SELECT m.id,m.business_name,m.updated_at,
+          SELECT m.id,m.slug,m.business_name,m.updated_at,
                  CASE
                    WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
                    WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
@@ -3133,11 +3224,12 @@ Working this way is harder and more expensive. The actives still have to earn th
         WHERE id = ${merchantId}
       `;
 
-      // Auto-enrich website SEO before unhiding & notifying IndexNow
+      // Auto-enrich SEO (website or Google/Maps/Yelp fallback) before unhiding & notifying IndexNow
       try {
-        const [claimSeoCheck] = await sql`SELECT seo_enrichment_status, website FROM "Merchant" WHERE id = ${merchantId} LIMIT 1`;
-        if (claimSeoCheck && claimSeoCheck.website && (!claimSeoCheck.seo_enrichment_status || claimSeoCheck.seo_enrichment_status === 'pending')) {
-          await enrichMerchantSeo(sql, merchantId, { timeoutMs: 7000 });
+        await ensureMerchantSlug(sql, merchantId);
+        const [claimSeoCheck] = await sql`SELECT seo_enrichment_status FROM "Merchant" WHERE id = ${merchantId} LIMIT 1`;
+        if (claimSeoCheck && (!claimSeoCheck.seo_enrichment_status || claimSeoCheck.seo_enrichment_status === 'pending')) {
+          await enrichMerchantSeo(sql, merchantId, { timeoutMs: 9500 });
         }
       } catch (e) { console.warn('[AutoSEO] Claim enrich warning:', e.message); }
 
@@ -3386,8 +3478,9 @@ Working this way is harder and more expensive. The actives still have to earn th
         await startCommissionAttribution(sql, merchantId);
 
         try {
-          if (claimMerch.website && (!claimMerch.seo_enrichment_status || claimMerch.seo_enrichment_status === 'pending')) {
-            await enrichMerchantSeo(sql, merchantId, { timeoutMs: 7000 });
+          await ensureMerchantSlug(sql, merchantId);
+          if (!claimMerch.seo_enrichment_status || claimMerch.seo_enrichment_status === 'pending') {
+            await enrichMerchantSeo(sql, merchantId, { timeoutMs: 9500 });
           }
         } catch (e) { console.warn('[AutoSEO] Claim Step 2 immediate-paid enrich warning:', e.message); }
         await notifyIndexNowForMerchant(sql, merchantId);
@@ -3469,8 +3562,9 @@ Working this way is harder and more expensive. The actives still have to earn th
 
       if (!wasAlreadyClaimed) {
         try {
-          if (claimMerch.website && (!claimMerch.seo_enrichment_status || claimMerch.seo_enrichment_status === 'pending')) {
-            await enrichMerchantSeo(sql, merchantId, { timeoutMs: 7000 });
+          await ensureMerchantSlug(sql, merchantId);
+          if (!claimMerch.seo_enrichment_status || claimMerch.seo_enrichment_status === 'pending') {
+            await enrichMerchantSeo(sql, merchantId, { timeoutMs: 9500 });
           }
         } catch (e) { console.warn('[AutoSEO] Claim Step 2 enrich warning:', e.message); }
         await notifyIndexNowForMerchant(sql, merchantId);
@@ -5078,6 +5172,7 @@ Working this way is harder and more expensive. The actives still have to earn th
         await sql`UPDATE "Campaign" SET title = ${d.welcome_offer_text}, updated_at = NOW()
           WHERE merchant_id = ${merchantId} AND campaign_type = 'initial'`;
       }
+      await ensureMerchantSlug(sql, merchantId, { forceRecalculate: Boolean(d.name) });
       await notifyIndexNowForMerchant(sql, merchantId);
       return send(res, 200, { success: true });
     }
@@ -6788,6 +6883,30 @@ Working this way is harder and more expensive. The actives still have to earn th
         await sql`UPDATE "Merchant" SET updated_at = NOW() WHERE id = ${merchantId}`;
       }
 
+      // Ensure permanent slug exists & re-run SEO enrichment if website, review_url, or category was updated
+      try {
+        await ensureMerchantSlug(sql, merchantId);
+        if (data.website !== undefined || data.review_url !== undefined || data.business_category !== undefined) {
+          const [profSeo] = await sql`
+            SELECT m.business_name, m.website, m.review_url, m.order_url, m.seo_source_url, m.seo_enrichment_status,
+                   l.city, l.state
+            FROM "Merchant" m
+            LEFT JOIN "MerchantLocation" l ON l.merchant_id = m.id AND l.is_active = true
+            WHERE m.id = ${merchantId}
+            LIMIT 1
+          `;
+          if (profSeo) {
+            const nextKey = buildEnrichmentSourceKey(profSeo, normalizeMerchantWebsite(profSeo.website));
+            const sourceChanged = nextKey !== profSeo.seo_source_url || data.business_category !== undefined;
+            if (sourceChanged || !profSeo.seo_enrichment_status || profSeo.seo_enrichment_status === 'pending') {
+              await enrichMerchantSeo(sql, merchantId, { force: sourceChanged, timeoutMs: 7500 });
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('[AutoSEO] Merchant profile update enrich warning:', e.message);
+      }
+
       await notifyIndexNowForMerchant(sql, merchantId);
       return send(res, 200, { success: true, message: 'Profile updated successfully', new_business_name: data.business_name });
     }
@@ -7721,9 +7840,10 @@ Working this way is harder and more expensive. The actives still have to earn th
         await sql`UPDATE "Merchant" SET is_hidden = ${body.is_hidden}, updated_at = NOW() WHERE id = ${merchantId}`;
         if (body.is_hidden === false) {
           try {
-            const [visSeoCheck] = await sql`SELECT seo_enrichment_status, website FROM "Merchant" WHERE id = ${merchantId} LIMIT 1`;
-            if (visSeoCheck && visSeoCheck.website && (!visSeoCheck.seo_enrichment_status || visSeoCheck.seo_enrichment_status === 'pending')) {
-              await enrichMerchantSeo(sql, merchantId, { timeoutMs: 7000 });
+            await ensureMerchantSlug(sql, merchantId);
+            const [visSeoCheck] = await sql`SELECT seo_enrichment_status FROM "Merchant" WHERE id = ${merchantId} LIMIT 1`;
+            if (visSeoCheck && (!visSeoCheck.seo_enrichment_status || visSeoCheck.seo_enrichment_status === 'pending')) {
+              await enrichMerchantSeo(sql, merchantId, { timeoutMs: 9500 });
             }
           } catch (e) { console.warn('[AutoSEO] Unhide enrich warning:', e.message); }
         }
@@ -8100,11 +8220,12 @@ Working this way is harder and more expensive. The actives still have to earn th
           }
         }
 
-        if (data.website && String(data.website).trim()) {
-          try {
-            await enrichMerchantSeo(sql, merchant.id, { timeoutMs: 7500 });
-          } catch (e) { console.warn('[AutoSEO] Pre-Setup create enrich warning:', e.message); }
-        }
+        const assignedSlug = await ensureMerchantSlug(sql, merchant.id);
+        merchant.slug = assignedSlug;
+
+        try {
+          await enrichMerchantSeo(sql, merchant.id, { timeoutMs: 9500 });
+        } catch (e) { console.warn('[AutoSEO] Pre-Setup create enrich warning:', e.message); }
 
         if (!isHidden) {
           await notifyIndexNowForMerchant(sql, merchant.id);
@@ -8465,12 +8586,40 @@ Working this way is harder and more expensive. The actives still have to earn th
           }
         }
 
-        const nextNormalizedSite = normalizeMerchantWebsite(data.website !== undefined ? data.website : merchant.website);
-        const siteChanged = Boolean(nextNormalizedSite && nextNormalizedSite !== merchant.seo_source_url);
-        const needsEnrichOnUnhide = Boolean(data.is_hidden === false && nextNormalizedSite && (!merchant.seo_enrichment_status || merchant.seo_enrichment_status === 'pending'));
-        if (siteChanged || needsEnrichOnUnhide) {
+        const nameChangedPreLive = Boolean(
+          data.business_name &&
+          data.business_name.trim() !== merchant.business_name &&
+          (!merchant.is_claimed || merchant.is_hidden)
+        );
+        await ensureMerchantSlug(sql, merchantId, { forceRecalculate: nameChangedPreLive });
+
+        const nextWebsiteVal = data.website !== undefined ? data.website : merchant.website;
+        const nextReviewVal = data.review_url !== undefined ? data.review_url : merchant.review_url;
+        const nextOrderVal = data.order_url !== undefined ? data.order_url : merchant.order_url;
+        const nextNameVal = data.business_name ? data.business_name.trim() : merchant.business_name;
+        const nextNormalizedSite = normalizeMerchantWebsite(nextWebsiteVal);
+        const nextSourceKey = buildEnrichmentSourceKey(
+          {
+            business_name: nextNameVal,
+            website: nextWebsiteVal,
+            review_url: nextReviewVal,
+            order_url: nextOrderVal,
+            city: cityVal,
+            state: stateVal
+          },
+          nextNormalizedSite
+        );
+        const sourceChanged = Boolean(
+          nextSourceKey !== merchant.seo_source_url ||
+          (data.business_category && data.business_category !== merchant.business_category)
+        );
+        const needsEnrichOnUnhide = Boolean(
+          data.is_hidden === false &&
+          (!merchant.seo_enrichment_status || merchant.seo_enrichment_status === 'pending')
+        );
+        if (sourceChanged || needsEnrichOnUnhide) {
           try {
-            await enrichMerchantSeo(sql, merchantId, { force: siteChanged, timeoutMs: 7000 });
+            await enrichMerchantSeo(sql, merchantId, { force: sourceChanged, timeoutMs: 9500 });
           } catch (e) { console.warn('[AutoSEO] Pre-Setup update enrich warning:', e.message); }
         }
 
@@ -9702,7 +9851,8 @@ Working this way is harder and more expensive. The actives still have to earn th
       } catch (histErr) { console.error('History record failed (approve):', histErr.message); }
 
       try {
-        await enrichMerchantSeo(sql, merchantId, { timeoutMs: 7500 });
+        await ensureMerchantSlug(sql, merchantId);
+        await enrichMerchantSeo(sql, merchantId, { timeoutMs: 9500 });
       } catch (e) { console.warn('[AutoSEO] Application approve enrich warning:', e.message); }
 
       await notifyIndexNowForMerchant(sql, merchantId);
@@ -9779,7 +9929,8 @@ Working this way is harder and more expensive. The actives still have to earn th
       } catch (emailErr) { console.error('Demo approval email failed:', emailErr.message); }
 
       try {
-        await enrichMerchantSeo(sql, merchantId, { timeoutMs: 7500 });
+        await ensureMerchantSlug(sql, merchantId);
+        await enrichMerchantSeo(sql, merchantId, { timeoutMs: 9500 });
       } catch (e) { console.warn('[AutoSEO] Demo approve enrich warning:', e.message); }
 
       await notifyIndexNowForMerchant(sql, merchantId);
@@ -11293,7 +11444,8 @@ Working this way is harder and more expensive. The actives still have to earn th
         // Strict 1000 character cap
         const textValue = promo_description ? promo_description.trim().slice(0, 1000) : null;
 
-        await sql`UPDATE "Merchant" SET promo_description = ${textValue} WHERE id = ${merchantId}`;
+        await sql`UPDATE "Merchant" SET promo_description = ${textValue}, updated_at = NOW() WHERE id = ${merchantId}`;
+        await notifyIndexNowForMerchant(sql, merchantId);
         return send(res, 200, { success: true, promo_description: textValue });
       } catch (err) {
         console.error('Update promo text error:', err);
@@ -11350,9 +11502,11 @@ Working this way is harder and more expensive. The actives still have to earn th
             UPDATE "Merchant"
             SET rating_score = COALESCE(${score}, rating_score),
                 rating_count = COALESCE(${count}, rating_count),
-                rating_platform = COALESCE(${platform}, rating_platform)
+                rating_platform = COALESCE(${platform}, rating_platform),
+                updated_at = NOW()
             WHERE id = ${merchantId}
           `;
+          await notifyIndexNowForMerchant(sql, merchantId);
         }
 
         return send(res, 200, { success: true, rating_score: score, rating_count: count, rating_platform: platform });
@@ -11725,11 +11879,14 @@ Working this way is harder and more expensive. The actives still have to earn th
       // Safe to Wipe PII
       // NOTE: MerchantUser.password_hash is NOT NULL in the schema,
       // so it must use a sentinel value instead of NULL to avoid constraint violations.
+      await notifyIndexNowForMerchant(sql, merchantId, { allowHidden: true });
+
       const deletedEmail = 'deleted_' + payload.userId + '@deleted.invalid';
       await sql`UPDATE "MerchantUser" SET email = ${deletedEmail}, password_hash = 'DELETED' WHERE id = ${payload.userId}`;
       await sql`
         UPDATE "Merchant"
-        SET contact_name = NULL,
+        SET slug = NULL,
+            contact_name = NULL,
             phone = NULL,
             website = NULL,
             logo_url = NULL,

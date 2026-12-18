@@ -1,10 +1,14 @@
 /**
  * backend/api/_seo-enrichment.js
  *
- * Automated Website-to-SEO Enrichment Engine (Option 1: Gemini Flash + URL Context + Fallback).
- * Reads a merchant's official website + key service/menu subpages once upon Pre-Setup creation,
- * Application approval, unhide, or backfill, extracting grounded real-world services, headline,
- * and search summary while safely falling back to our existing category SEO engine if blocked.
+ * Automated Merchant SEO & AI-Search Enrichment Engine:
+ *  - Primary Path: Gemini Flash-Lite + URL Context + direct homepage/subpage scrape when an official website exists.
+ *  - Automatic Grounded Search Fallback: Gemini Flash-Lite + Google Search Grounding (`googleSearch: {}`)
+ *    verifying Google Maps, Yelp, and public business profiles using exact Business Name + Address + City + State
+ *    + Phone + Review/Social URL whenever a merchant has no website, uses Instagram/Yelp/Maps only, or has a
+ *    Cloudflare/bot-blocked website.
+ *  - Strict Anti-Hallucination Guard: Rejects ungrounded or mismatched-location results cleanly to `'fallback'`
+ *    and never overwrites a custom `promo_description` written by the merchant.
  */
 
 const cheerio = require('cheerio');
@@ -61,6 +65,211 @@ function normalizeMerchantWebsite(rawUrl) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Normalize any public external http/https URL (including Yelp, Google Maps, Instagram, ordering links)
+ * while still rejecting localhost/private IPs and perkfinity.net.
+ */
+function normalizePublicProfileUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  let cleaned = rawUrl.trim();
+  if (!cleaned || /^n\/?a$/i.test(cleaned) || /^none$/i.test(cleaned)) return null;
+  if (/^(mailto:|tel:|javascript:)/i.test(cleaned)) return null;
+  if (!/^https?:\/\//i.test(cleaned)) cleaned = 'https://' + cleaned;
+  try {
+    const parsed = new URL(cleaned);
+    if (!['http:', 'https:'].includes(parsed.protocol)) return null;
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (!host || !host.includes('.') || isPrivateHost(host)) return null;
+    if (host === 'perkfinity.net' || host.endsWith('.perkfinity.net')) return null;
+    parsed.protocol = 'https:';
+    parsed.hash = '';
+    return parsed.toString().replace(/\/+$/, '') || `https://${parsed.hostname}`;
+  } catch {
+    return null;
+  }
+}
+
+function buildEnrichmentSourceKey(merchant, normalizedWebsite) {
+  if (normalizedWebsite) return normalizedWebsite;
+  const normOrderWebsite = normalizeMerchantWebsite(merchant?.order_url);
+  if (normOrderWebsite) return normOrderWebsite;
+  const rev = normalizePublicProfileUrl(merchant?.review_url);
+  if (rev) return `search:${rev}`;
+  const socialSite = normalizePublicProfileUrl(merchant?.website);
+  if (socialSite) return `search:${socialSite}`;
+  const ord = normalizePublicProfileUrl(merchant?.order_url);
+  if (ord) return `search:${ord}`;
+  const cleanName = String(merchant?.business_name || '').trim().toLowerCase();
+  const cleanCity = String(merchant?.city || '').split(',')[0].trim().toLowerCase();
+  const cleanState = String(merchant?.state || '').trim().toLowerCase();
+  return `search:${cleanName}|${cleanCity}|${cleanState}`;
+}
+
+/**
+ * Lightweight, polite public metadata lookup (OpenStreetMap Nominatim extratags + public HTTP 200 OpenGraph/JSON-LD)
+ * for merchants without an official website or when AI Studio Free Tier returns 429 on googleSearch.
+ * Never bypasses 401/403/429 or anti-bot pages.
+ */
+async function discoverOpenDataAndProfileContext(merchant, timeoutMs = 3500) {
+  const facts = [];
+  let discoveredWebsite = null;
+  const bName = String(merchant?.business_name || '').trim();
+  const cleanCity = String(merchant?.city || '').split(',')[0].trim();
+  const cleanState = String(merchant?.state || '').trim();
+
+  // 1. Polite OpenStreetMap Nominatim POI lookup for public tags (cuisine, shop, specialty, official website)
+  if (bName && cleanCity && merchant?.business_presence !== 'online') {
+    try {
+      const q = [bName, cleanCity, cleanState].filter(Boolean).join(', ');
+      const nomUrl = `https://nominatim.openstreetmap.org/search?format=jsonv2&extratags=1&namedetails=1&limit=2&q=${encodeURIComponent(q)}`;
+      const res = await fetch(nomUrl, {
+        headers: {
+          'User-Agent': 'Perkfinity-SEO-Enrichment/1.0 (https://www.perkfinity.net)',
+          'Accept': 'application/json'
+        },
+        signal: AbortSignal.timeout(Math.min(2200, timeoutMs))
+      });
+      if (res.ok) {
+        const rows = await res.json();
+        if (Array.isArray(rows) && rows.length > 0) {
+          const nameTokens = bName.toLowerCase().split(/[^a-z0-9]+/).filter(t => t.length >= 3);
+          const hit = rows.find(r => {
+            const disp = String(r.display_name || '').toLowerCase();
+            return nameTokens.length > 0 && nameTokens.some(t => disp.includes(t)) && disp.includes(cleanCity.toLowerCase());
+          });
+          if (hit) {
+            const tags = hit.extratags || {};
+            const tagSummary = [
+              hit.type && hit.type !== 'yes' ? `type: ${hit.type}` : '',
+              tags.cuisine ? `cuisine: ${tags.cuisine}` : '',
+              tags['healthcare:speciality'] ? `specialty: ${tags['healthcare:speciality']}` : '',
+              tags.beauty ? `beauty: ${tags.beauty}` : '',
+              tags.service ? `service: ${tags.service}` : '',
+              tags.description ? `description: ${tags.description}` : ''
+            ].filter(Boolean).join('; ');
+            if (tagSummary) facts.push(`OpenStreetMap verified POI tags: ${tagSummary}`);
+            const osmSite = normalizeMerchantWebsite(tags.website || tags['contact:website'] || '');
+            if (osmSite) discoveredWebsite = osmSite;
+          }
+        }
+      }
+    } catch {
+      // ignore Nominatim timeout
+    }
+  }
+
+  // 2. Polite HTTP 200 OpenGraph / meta description check on public profile/order URLs (skips any 401/403/429/blocked site)
+  const candidateUrls = [
+    normalizePublicProfileUrl(merchant?.order_url),
+    normalizePublicProfileUrl(merchant?.review_url),
+    normalizePublicProfileUrl(merchant?.website)
+  ].filter(Boolean).slice(0, 2);
+
+  for (const pUrl of candidateUrls) {
+    try {
+      const res = await fetch(pUrl, {
+        redirect: 'follow',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; PerkfinityBot/1.0; +https://www.perkfinity.net)',
+          'Accept': 'text/html,application/xhtml+xml'
+        },
+        signal: AbortSignal.timeout(Math.min(2000, timeoutMs))
+      });
+      if (!res.ok) continue;
+      const html = (await res.text()).slice(0, 60000);
+      if (BLOCKED_OR_PARKED_RE.test(html.slice(0, 1500))) continue;
+      const $ = cheerio.load(html);
+      const ogTitle = ($('meta[property="og:title"]').attr('content') || $('title').text() || '').replace(/\s+/g, ' ').trim();
+      const ogDesc = ($('meta[property="og:description"]').attr('content') || $('meta[name="description"]').attr('content') || '').replace(/\s+/g, ' ').trim();
+      const snippet = [ogTitle, ogDesc].filter(s => s && s.length >= 12 && !BLOCKED_OR_PARKED_RE.test(s)).join(' — ');
+      if (snippet.length >= 30) {
+        facts.push(`Public listing metadata (${new URL(pUrl).hostname}): ${snippet.slice(0, 420)}`);
+      }
+    } catch {
+      // ignore unreachable profile URL
+    }
+  }
+
+  return { facts, discoveredWebsite };
+}
+
+/**
+ * Tier 3 Free-Tier Grounded Extraction: Extracts grounded specialty headline, summary, and search terms
+ * strictly from verified merchant bio, specific welcome offer, OpenStreetMap tags, and public profile snippets
+ * using standard Gemini Flash-Lite (0 paid tool quota required; never hallucinates unverified services).
+ */
+async function extractSeoFromVerifiedContext({ merchant, openFacts = [], apiKey, model = DEFAULT_GEMINI_MODEL, timeoutMs = 8000 }) {
+  if (!apiKey) return { ok: false, reason: 'missing_api_key' };
+  const bName = String(merchant?.business_name || '').trim();
+  if (!bName || /\b(dev\s+e2e|regression\s+test|nonexistent-perkfinity)\b/i.test(`${bName} ${merchant?.website || ''}`)) {
+    return { ok: false, reason: 'synthetic_test_merchant' };
+  }
+
+  const bio = String(merchant?.promo_description || '').replace(/\s+/g, ' ').trim();
+  const offer = String(merchant?.welcome_offer_text || '').replace(/\s+/g, ' ').trim();
+  const category = String(merchant?.business_category || '').trim();
+  const cleanCity = String(merchant?.city || '').split(',')[0].trim();
+  const cleanState = String(merchant?.state || '').trim();
+  const urlSlugHints = [merchant?.review_url, merchant?.order_url, merchant?.website]
+    .filter(Boolean)
+    .map(u => String(u).slice(0, 140));
+
+  // Require real substantive signal (either verified open-web/profile facts, a substantive >=40-char bio, or specific item nouns in offer + business name)
+  const hasRealBio = bio.length >= 40;
+  const hasOpenFacts = Array.isArray(openFacts) && openFacts.length > 0;
+  const hasSpecificOfferOrUrl = offer.split(/\s+/).length >= 3 || urlSlugHints.length > 0;
+  if (!hasRealBio && !hasOpenFacts && !hasSpecificOfferOrUrl) {
+    return { ok: false, reason: 'insufficient_verified_context' };
+  }
+
+  const contextBlock = [
+    `- Business Name: "${bName}"`,
+    category ? `- Business Category: "${category}"` : '',
+    cleanCity ? `- Location: ${[cleanCity, cleanState].filter(Boolean).join(', ')}` : '- Presence: Online / Nationwide',
+    offer ? `- Verified Member Offer: "${offer}"` : '',
+    hasRealBio ? `- Merchant-Provided Business Description: "${bio.slice(0, 900)}"` : '',
+    urlSlugHints.length ? `- Official Profile / Ordering Links: ${urlSlugHints.join(' , ')}` : '',
+    ...(openFacts || []).map(f => `- ${f}`)
+  ].filter(Boolean).join('\n');
+
+  const prompt = [
+    `Extract grounded SEO metadata STRICTLY from the verified business profile facts below (do NOT invent unstated specialties, cuisines, or treatments):`,
+    contextBlock,
+    ``,
+    `If the facts above are too vague or generic to determine concrete real-world services/products for "${bName}", set "entity_verified": false and "confidence": "low".`,
+    `Otherwise output ONLY a raw JSON object (no markdown fences, no commentary) with these exact keys:`,
+    `1. "entity_verified": true | false`,
+    `2. "niche_headline": concise 3-7 word classy specialty label grounded strictly in the facts above (e.g., "Fresh Juices, Smoothies & Cafe", "Private Hair Salon & Grooming Studio", "Wildcrafted Sea Moss & Wellness"). Do NOT include the business name, city, prices, or the word "Deals".`,
+    `3. "seo_summary": 1-2 natural, inviting factual sentences (max 235 characters total, first sentence <= 105 characters) describing what "${bName}" offers based strictly on the facts above. No cheesy hype and no invented claims.`,
+    `4. "services": array of 5-9 concrete search terms grounded strictly in their stated category, offer, bio, and profile facts (combining broad category terms locals search and specific offerings stated above).`,
+    `5. "confidence": "high" | "medium" | "low".`
+  ].join('\n');
+
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey
+    },
+    body: JSON.stringify({
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      generationConfig: { temperature: 0.1 }
+    }),
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+
+  if (!res.ok) {
+    const errSnippet = await res.text().catch(() => '');
+    return { ok: false, reason: `gemini_ctx_http_${res.status}`, detail: errSnippet.slice(0, 200) };
+  }
+
+  const data = await res.json();
+  const textOut = (data?.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('\n').trim();
+  const parsed = parseJsonPayload(textOut);
+  return validateEnrichmentResult(parsed, merchant);
 }
 
 /**
@@ -171,6 +380,9 @@ function validateEnrichmentResult(parsed, merchant = {}) {
   if (!parsed || typeof parsed !== 'object') {
     return { ok: false, reason: 'invalid_json' };
   }
+  if (parsed.entity_verified === false) {
+    return { ok: false, reason: 'entity_not_verified' };
+  }
   const conf = String(parsed.confidence || '').toLowerCase().trim();
   if (conf === 'low') {
     return { ok: false, reason: 'low_confidence' };
@@ -188,11 +400,13 @@ function validateEnrichmentResult(parsed, merchant = {}) {
   }
 
   // Strip city or merchant name if accidentally leaked into headline
-  const city = String(merchant.city || '').trim();
+  const city = String(merchant.city || '').split(',')[0].trim();
   if (city) {
     const escCity = city.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     nicheHeadline = nicheHeadline.replace(new RegExp(`\\s+(?:in|near|at)\\s+${escCity}\\b.*$`, 'i'), '').trim();
   }
+  // Also strip trailing "Deals" / "Coupons" if Gemini appended it
+  nicheHeadline = nicheHeadline.replace(/\s+(?:deals|coupons|discounts|offers|specials)\s*$/i, '').trim();
 
   const seen = new Set();
   const services = [];
@@ -221,7 +435,7 @@ function validateEnrichmentResult(parsed, merchant = {}) {
 }
 
 /**
- * Call Gemini 3.5 Flash-Lite with URL Context (+ optional direct fallback text)
+ * Call Gemini Flash-Lite with URL Context (+ optional direct fallback text)
  * to extract grounded service keywords, search headline, and factual summary.
  */
 async function extractSeoWithGemini({ merchant, urls, fallbackText = '', apiKey, model = DEFAULT_GEMINI_MODEL, timeoutMs = 12000 }) {
@@ -229,10 +443,11 @@ async function extractSeoWithGemini({ merchant, urls, fallbackText = '', apiKey,
   const targetUrls = (Array.isArray(urls) ? urls : [urls]).filter(Boolean).slice(0, 3);
   if (!targetUrls.length) return { ok: false, reason: 'no_urls' };
 
-  const isOnlineOnly = merchant?.business_presence === 'online' && !merchant?.city;
+  const cleanCity = String(merchant?.city || '').split(',')[0].trim();
+  const isOnlineOnly = merchant?.business_presence === 'online' && !cleanCity;
   const locationContext = isOnlineOnly
     ? 'Online / nationwide store'
-    : [merchant?.city, merchant?.state].filter(Boolean).join(', ') || 'Southern California';
+    : [cleanCity, merchant?.state].filter(Boolean).join(', ') || 'United States';
 
   const urlListBlock = targetUrls.map(u => `- ${u}`).join('\n');
   const fallbackBlock = (fallbackText && fallbackText.length >= 250)
@@ -244,10 +459,145 @@ async function extractSeoWithGemini({ merchant, urls, fallbackText = '', apiKey,
     urlListBlock,
     fallbackBlock,
     `Strictly output ONLY a raw JSON object (no markdown fences, no commentary) with these exact keys:`,
-    `1. "niche_headline": concise 4-8 word consumer search specialty label that leads with the broad high-volume local offering most people search (e.g., "Pizza", "Auto Repair", "Med Spa", "Dentist") paired with any differentiating cuisine, dietary, or specialty modifiers explicitly stated on the website (e.g., "Pizza, Halal & Persian Food & Cafe" or "Auto Repair, Brakes & European Car Service"). Do NOT include the business name, city, or prices/discounts.`,
-    `2. "seo_summary": 1-2 factual sentences, max 235 characters total, where the FIRST sentence is <= 105 characters and explicitly names both their broad core category/offerings and their key specialties from the site (if multi-location, focus on "${locationContext}"). No hype ("Welcome to", "Premier", "Call today"), no invented discounts or claims.`,
-    `3. "services": array of 8-10 concrete grounded search terms from the site combining: (a) 3-4 broad high-volume generic terms locals type or ask AI for (e.g., "pizza", "pizza restaurant", "cafe", "lunch specials", "brake repair") AND (b) 4-6 specific niche/specialty terms explicitly stated on the site (e.g., "Persian pizza", "halal sandwiches", "synthetic oil change", "Botox & Dysport"). Never invent offerings not present on the site.`,
+    `1. "niche_headline": concise 3-7 word classy specialty label that leads with the core business type or offering most people search (e.g., "Pizza, Halal Sandwiches & Persian Cafe", "Auto Repair, Brakes & Tires", "Med Spa, Botox & Laser Skincare", "Family & Cosmetic Dentistry"). Do NOT include the business name, city, prices, or the word "Deals".`,
+    `2. "seo_summary": 1-2 natural, inviting sentences (max 235 characters total, first sentence <= 105 characters) factually describing what they offer or specialize in based on the site (if multi-location, focus on "${locationContext}"). No cheesy hype ("Welcome to", "Premier", "Call today") and no invented discounts.`,
+    `3. "services": array of 8-10 concrete grounded search terms from the site combining: (a) 3-4 broad high-volume terms locals search (e.g., "pizza", "pizza restaurant", "brake repair", "haircut") AND (b) 4-6 specific menu items, treatments, or specialties explicitly stated on the site (e.g., "Persian pizza", "halal sandwiches", "synthetic oil change", "Botox & Dysport"). Never invent offerings not present on the site.`,
     `4. "confidence": "high" | "medium" | "low". Set "low" if the website is blocked, parked, under construction, returns an error, or cannot be read.`
+  ].join('\n');
+
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const hasUsableFallbackText = typeof fallbackText === 'string' && fallbackText.length >= 250;
+
+  let data = null;
+  let usedDirectTextFallback = false;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        tools: [{ urlContext: {} }],
+        generationConfig: { temperature: 0.1 }
+      }),
+      signal: AbortSignal.timeout(hasUsableFallbackText ? Math.min(timeoutMs, 6500) : timeoutMs)
+    });
+
+    if (!res.ok) {
+      const errSnippet = await res.text().catch(() => '');
+      if (!hasUsableFallbackText) {
+        return { ok: false, reason: `gemini_http_${res.status}`, detail: errSnippet.slice(0, 200) };
+      }
+    } else {
+      data = await res.json();
+    }
+  } catch (err) {
+    if (!hasUsableFallbackText) {
+      return { ok: false, reason: 'gemini_url_timeout', detail: String(err?.message || err).slice(0, 120) };
+    }
+  }
+
+  let candidate = data?.candidates?.[0];
+  const urlMeta = candidate?.urlContextMetadata?.urlMetadata || [];
+  const urlContextSucceeded = Array.isArray(urlMeta) && urlMeta.some(u => u.urlRetrievalStatus === 'URL_RETRIEVAL_STATUS_SUCCESS');
+
+  // Fast 0.8s recovery when urlContext timed out or failed on a slow Wix/Squarespace site whose homepage text we already scraped
+  if ((!candidate || !urlContextSucceeded) && hasUsableFallbackText) {
+    try {
+      const resFast = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey
+        },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          generationConfig: { temperature: 0.1 }
+        }),
+        signal: AbortSignal.timeout(4500)
+      });
+      if (resFast.ok) {
+        const fastData = await resFast.json();
+        if (fastData?.candidates?.[0]) {
+          candidate = fastData.candidates[0];
+          usedDirectTextFallback = true;
+        }
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  if (!urlContextSucceeded && !usedDirectTextFallback && !hasUsableFallbackText) {
+    return { ok: false, reason: 'site_unreadable' };
+  }
+  if (!candidate) {
+    return { ok: false, reason: 'site_unreadable' };
+  }
+
+  const textOut = (candidate?.content?.parts || []).map(p => p.text || '').join('\n').trim();
+  const parsed = parseJsonPayload(textOut);
+  return validateEnrichmentResult(parsed, merchant);
+}
+
+/**
+ * Grounded Google Search / Google Maps / Yelp fallback for businesses without an official website,
+ * Instagram/Yelp/Maps-only businesses, or Cloudflare-blocked websites.
+ * Strictly verifies business identity + city/state before accepting results.
+ */
+async function extractSeoWithGoogleSearch({ merchant, apiKey, model = DEFAULT_GEMINI_MODEL, timeoutMs = 12000 }) {
+  if (!apiKey) return { ok: false, reason: 'missing_api_key' };
+  const bName = String(merchant?.business_name || '').trim();
+  if (!bName || bName.length < 2) return { ok: false, reason: 'missing_business_name' };
+
+  // Never run external search grounding on synthetic automated test placeholders
+  if (/\b(dev\s+e2e|regression\s+test|nonexistent-perkfinity)\b/i.test(`${bName} ${merchant?.website || ''}`)) {
+    return { ok: false, reason: 'synthetic_test_merchant' };
+  }
+
+  const cleanCity = String(merchant?.city || '').split(',')[0].trim();
+  const cleanState = String(merchant?.state || '').trim().toUpperCase();
+  const isOnlineOnly = merchant?.business_presence === 'online' && !cleanCity;
+
+  const profileUrls = [
+    normalizePublicProfileUrl(merchant?.website),
+    normalizePublicProfileUrl(merchant?.review_url),
+    normalizePublicProfileUrl(merchant?.order_url)
+  ].filter(Boolean);
+
+  // Require either a city/state (for local/hybrid/mobile) OR a public profile/social/review URL (for online-only)
+  if (isOnlineOnly && profileUrls.length === 0) {
+    return { ok: false, reason: 'insufficient_online_identity' };
+  }
+
+  const identityLines = [
+    `- Business Name: "${bName}"`,
+    merchant?.business_category ? `- Category: "${merchant.business_category}"` : '',
+    isOnlineOnly
+      ? `- Presence: Online / Nationwide Brand`
+      : `- Exact Location: ${[merchant?.address, cleanCity, cleanState, merchant?.postal_code].filter(Boolean).join(', ')}`,
+    merchant?.public_phone ? `- Phone: ${merchant.public_phone}` : '',
+    profileUrls.length ? `- Known Official / Yelp / Google Maps / Social Links: ${profileUrls.join(' , ')}` : ''
+  ].filter(Boolean).join('\n');
+
+  const prompt = [
+    `Use Google Search to look up verified public listings (Google Maps, Yelp, official website, or official social/directory pages) for this SPECIFIC business:`,
+    identityLines,
+    ``,
+    `CRITICAL VERIFICATION RULE:`,
+    isOnlineOnly
+      ? `You MUST confirm the search results match the exact brand "${bName}" at ${profileUrls.join(' or ')}. If no matching public listing exists, set "entity_verified": false and "confidence": "low".`
+      : `You MUST confirm the search results match "${bName}" operating in or serving ${cleanCity || 'this area'}${cleanState ? ', ' + cleanState : ''}. Do NOT mix in information from an unrelated business with a similar name in a different state or region. If you cannot verify this specific business on Google/Yelp/Maps, set "entity_verified": false and "confidence": "low".`,
+    ``,
+    `Strictly output ONLY a raw JSON object (no markdown fences, no commentary) with these exact keys:`,
+    `1. "entity_verified": true | false`,
+    `2. "matched_state": 2-letter US state code confirmed from listings (e.g. "CA"), or "ONLINE" for online-only brands, or "" if unverified.`,
+    `3. "niche_headline": concise 3-7 word classy specialty label based strictly on verified listings/reviews (e.g., "Fresh Juices, Smoothies & Acai Bowls", "Men's & Women's Haircuts & Barbershop", "Auto Repair, Tires & Brake Service"). Do NOT include the business name, city, ratings, prices, or the word "Deals".`,
+    `4. "seo_summary": 1-2 natural, factual sentences (max 235 characters total, first sentence <= 105 characters) summarizing their real offerings and customer-loved specialties from verified listings/reviews. No hype, no star-rating numbers, no invented discounts.`,
+    `5. "services": array of 6-10 concrete offerings, menu items, treatments, or services confirmed from their Google/Yelp/directory listings (combining 3-4 broad search terms and 3-6 specific specialties). Never invent unverified items.`,
+    `6. "confidence": "high" | "medium" | "low".`
   ].join('\n');
 
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
@@ -259,7 +609,7 @@ async function extractSeoWithGemini({ merchant, urls, fallbackText = '', apiKey,
     },
     body: JSON.stringify({
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      tools: [{ urlContext: {} }],
+      tools: [{ googleSearch: {} }],
       generationConfig: { temperature: 0.1 }
     }),
     signal: AbortSignal.timeout(timeoutMs)
@@ -267,28 +617,36 @@ async function extractSeoWithGemini({ merchant, urls, fallbackText = '', apiKey,
 
   if (!res.ok) {
     const errSnippet = await res.text().catch(() => '');
-    return { ok: false, reason: `gemini_http_${res.status}`, detail: errSnippet.slice(0, 200) };
+    return { ok: false, reason: `gemini_search_http_${res.status}`, detail: errSnippet.slice(0, 200) };
   }
 
   const data = await res.json();
   const candidate = data?.candidates?.[0];
-  const urlMeta = candidate?.urlContextMetadata?.urlMetadata || [];
-  const urlContextSucceeded = Array.isArray(urlMeta) && urlMeta.some(u => u.urlRetrievalStatus === 'URL_RETRIEVAL_STATUS_SUCCESS');
-  const hasUsableFallbackText = typeof fallbackText === 'string' && fallbackText.length >= 250;
-
-  // Anti-hallucination guard: never accept output if neither URL Context nor direct fetch actually read the page
-  if (!urlContextSucceeded && !hasUsableFallbackText) {
-    return { ok: false, reason: 'site_unreadable' };
+  const groundingChunks = candidate?.groundingMetadata?.groundingChunks || [];
+  if (!Array.isArray(groundingChunks) || groundingChunks.length === 0) {
+    return { ok: false, reason: 'ungrounded_search' };
   }
 
   const textOut = (candidate?.content?.parts || []).map(p => p.text || '').join('\n').trim();
   const parsed = parseJsonPayload(textOut);
+  if (!parsed || parsed.entity_verified !== true) {
+    return { ok: false, reason: 'entity_not_verified' };
+  }
+
+  // State mismatch guard for local businesses
+  if (!isOnlineOnly && cleanState && cleanState.length === 2 && parsed.matched_state) {
+    const mState = String(parsed.matched_state).trim().toUpperCase();
+    if (mState.length === 2 && mState !== cleanState) {
+      return { ok: false, reason: `state_mismatch_${mState}_vs_${cleanState}` };
+    }
+  }
+
   return validateEnrichmentResult(parsed, merchant);
 }
 
 /**
  * End-to-end safe merchant SEO enrichment runner.
- * Never throws upstream — records 'enriched', 'fallback', or 'skipped' in DB cleanly.
+ * Never throws upstream — records 'enriched' or 'fallback' in DB cleanly.
  */
 async function enrichMerchantSeo(sql, merchantId, opts = {}) {
   if (!sql || !merchantId) return { status: 'skipped', reason: 'missing_args' };
@@ -297,11 +655,12 @@ async function enrichMerchantSeo(sql, merchantId, opts = {}) {
 
   try {
     const [m] = await sql`
-      SELECT m.id, m.business_name, m.business_category, m.business_presence, m.website,
+      SELECT m.id, m.business_name, m.business_category, m.business_presence,
+             m.website, m.review_url, m.order_url, m.public_phone, m.welcome_offer_text,
              m.promo_description, m.application_status, m.billing_status, m.status, m.is_hidden,
              m.seo_niche_headline, m.seo_summary, m.seo_keywords,
              m.seo_enrichment_status, m.seo_enriched_at, m.seo_source_url,
-             l.city, l.state
+             l.address, l.city, l.state, l.postal_code
       FROM "Merchant" m
       LEFT JOIN "MerchantLocation" l ON l.merchant_id = m.id AND l.is_active = true
       WHERE m.id = ${merchantId}
@@ -314,78 +673,134 @@ async function enrichMerchantSeo(sql, merchantId, opts = {}) {
       return { status: 'skipped', reason: 'inactive_merchant' };
     }
 
-    const normalizedUrl = normalizeMerchantWebsite(m.website);
-    if (!normalizedUrl) {
-      await sql`
-        UPDATE "Merchant"
-        SET seo_enrichment_status = 'skipped',
-            seo_enriched_at = NOW(),
-            updated_at = NOW()
-        WHERE id = ${merchantId}
-      `;
-      return { status: 'skipped', reason: 'no_valid_website' };
-    }
+    const normalizedUrl = normalizeMerchantWebsite(m.website) || normalizeMerchantWebsite(m.order_url);
+    const sourceKey = buildEnrichmentSourceKey(m, normalizedUrl);
 
-    // Cooldown check: skip re-fetching if same source URL already enriched within 180 days
-    if (!force && m.seo_enrichment_status === 'enriched' && m.seo_source_url === normalizedUrl && m.seo_enriched_at) {
+    // Cooldown check: skip re-fetching if same source key already enriched within 180 days
+    const matchesCooldownSource = m.seo_source_url === sourceKey
+      || m.seo_source_url === `context:${sourceKey}`
+      || m.seo_source_url === `search:${sourceKey}`;
+    if (!force && m.seo_enrichment_status === 'enriched' && matchesCooldownSource && m.seo_enriched_at) {
       const ageMs = Date.now() - new Date(m.seo_enriched_at).getTime();
       if (ageMs < COOLDOWN_MS) {
-        return { status: 'cached', sourceUrl: normalizedUrl };
+        return { status: 'cached', sourceUrl: sourceKey };
       }
     }
 
     const apiKey = opts.apiKey !== undefined ? opts.apiKey : process.env.GEMINI_API_KEY;
     const customExtractor = opts.geminiFn;
-    if (!customExtractor && (!apiKey || process.env.NODE_ENV === 'test')) {
+    const customSearchExtractor = opts.searchFn;
+    if (!customExtractor && !customSearchExtractor && (!apiKey || process.env.NODE_ENV === 'test')) {
       await sql`
         UPDATE "Merchant"
         SET seo_enrichment_status = 'pending',
-            seo_source_url = ${normalizedUrl},
+            seo_source_url = ${sourceKey},
             updated_at = NOW()
         WHERE id = ${merchantId}
       `;
       return { status: 'pending', reason: 'no_api_key_or_test_env' };
     }
 
-    const discovery = opts.discoveryFn
-      ? await opts.discoveryFn(normalizedUrl)
-      : await discoverSubpagesAndText(normalizedUrl, Math.min(4000, Math.floor(timeoutMs * 0.45)));
+    let result = null;
+    let finalSourceUrl = sourceKey;
+    const activeModel = opts.model || DEFAULT_GEMINI_MODEL;
 
-    if (discovery.blocked && !discovery.fallbackText && (!discovery.subpages || discovery.subpages.length === 0)) {
-      await sql`
-        UPDATE "Merchant"
-        SET seo_enrichment_status = 'fallback',
-            seo_enriched_at = NOW(),
-            seo_source_url = ${normalizedUrl},
-            updated_at = NOW()
-        WHERE id = ${merchantId}
-      `;
-      return { status: 'fallback', reason: 'site_blocked_or_parked', sourceUrl: normalizedUrl };
+    // 1. Tier 1: Direct official website (or official order_url domain) scrape + Gemini URL Context
+    if (normalizedUrl) {
+      const discovery = opts.discoveryFn
+        ? await opts.discoveryFn(normalizedUrl)
+        : await discoverSubpagesAndText(normalizedUrl, Math.min(3800, Math.floor(timeoutMs * 0.4)));
+
+      // Only invoke Gemini urlContext if the site was reachable OR returned an HTTP block (401/403/429) where Google's crawler may still succeed; skip dead DNS/connection failures immediately
+      if (discovery.reachable || discovery.blocked) {
+        const targetUrls = [normalizedUrl, ...(discovery.subpages || [])].slice(0, 3);
+        const geminiTimeout = discovery.reachable ? Math.max(4000, timeoutMs - 2000) : Math.min(4500, Math.max(3000, timeoutMs - 3000));
+        result = customExtractor
+          ? await customExtractor({ merchant: m, urls: targetUrls, fallbackText: discovery.fallbackText || '', apiKey })
+          : await extractSeoWithGemini({
+              merchant: m,
+              urls: targetUrls,
+              fallbackText: discovery.fallbackText || '',
+              apiKey,
+              model: activeModel,
+              timeoutMs: geminiTimeout
+            });
+      }
     }
 
-    const targetUrls = [normalizedUrl, ...(discovery.subpages || [])].slice(0, 3);
-    const geminiTimeout = Math.max(4000, timeoutMs - 2000);
-    const result = customExtractor
-      ? await customExtractor({ merchant: m, urls: targetUrls, fallbackText: discovery.fallbackText || '', apiKey })
-      : await extractSeoWithGemini({
+    // 2. Tier 2: Grounded Google Search / Maps / Yelp fallback (active whenever AI Studio key has Search Grounding quota)
+    if ((!result || !result.ok) && (!customExtractor || customSearchExtractor)) {
+      const searchTimeout = normalizedUrl ? Math.max(3500, Math.floor(timeoutMs * 0.55)) : Math.max(4000, timeoutMs - 2000);
+      const searchRes = customSearchExtractor
+        ? await customSearchExtractor({ merchant: m, apiKey })
+        : await extractSeoWithGoogleSearch({
+            merchant: m,
+            apiKey,
+            model: activeModel,
+            timeoutMs: searchTimeout
+          });
+      if (searchRes && searchRes.ok) {
+        result = searchRes;
+        finalSourceUrl = normalizedUrl ? `search:${normalizedUrl}` : sourceKey;
+      } else if (!result) {
+        result = searchRes;
+      }
+    }
+
+    // 3. Tier 3: Free-Tier OpenStreetMap POI + Public OpenGraph + Verified Merchant Bio/Offer Extraction
+    //    (Handles no-website/social-only/SPA stores even when Free-Tier AI Studio key has 0 googleSearch quota!)
+    if ((!result || !result.ok) && !customExtractor && !customSearchExtractor) {
+      const openCtx = await discoverOpenDataAndProfileContext(m, 3000);
+      // If OpenStreetMap revealed an official website that wasn't entered on the profile, try Tier 1 URL Context on it!
+      if (openCtx.discoveredWebsite && openCtx.discoveredWebsite !== normalizedUrl) {
+        const disc2 = await discoverSubpagesAndText(openCtx.discoveredWebsite, 3000);
+        if (!disc2.blocked) {
+          const osmWebRes = await extractSeoWithGemini({
+            merchant: m,
+            urls: [openCtx.discoveredWebsite, ...(disc2.subpages || [])].slice(0, 2),
+            fallbackText: disc2.fallbackText || '',
+            apiKey,
+            model: activeModel,
+            timeoutMs: 5500
+          });
+          if (osmWebRes && osmWebRes.ok) {
+            result = osmWebRes;
+            finalSourceUrl = openCtx.discoveredWebsite;
+          }
+        }
+      }
+      if (!result || !result.ok) {
+        const ctxRes = await extractSeoFromVerifiedContext({
           merchant: m,
-          urls: targetUrls,
-          fallbackText: discovery.fallbackText || '',
+          openFacts: openCtx.facts,
           apiKey,
-          model: opts.model || DEFAULT_GEMINI_MODEL,
-          timeoutMs: geminiTimeout
+          model: activeModel,
+          timeoutMs: 5500
         });
+        if (ctxRes && ctxRes.ok) {
+          result = ctxRes;
+          finalSourceUrl = `context:${sourceKey}`;
+        } else if (!result) {
+          result = ctxRes;
+        }
+      }
+    }
 
     if (!result || !result.ok) {
+      // Keep status = 'pending' ONLY if Gemini itself hit a transient rate/server error so nightly cron retries
+      const isTransientGeminiErr = /^gemini_(?:http|ctx_http)_(?:429|5\d\d)$/.test(String(result?.reason || ''));
+      const nextStatus = isTransientGeminiErr && (!m.seo_enrichment_status || m.seo_enrichment_status === 'pending')
+        ? 'pending'
+        : 'fallback';
       await sql`
         UPDATE "Merchant"
-        SET seo_enrichment_status = 'fallback',
+        SET seo_enrichment_status = ${nextStatus},
             seo_enriched_at = NOW(),
-            seo_source_url = ${normalizedUrl},
+            seo_source_url = ${finalSourceUrl},
             updated_at = NOW()
         WHERE id = ${merchantId}
       `;
-      return { status: 'fallback', reason: result?.reason || 'enrichment_rejected', sourceUrl: normalizedUrl };
+      return { status: nextStatus, reason: result?.reason || 'enrichment_rejected', sourceUrl: finalSourceUrl };
     }
 
     await sql`
@@ -395,7 +810,7 @@ async function enrichMerchantSeo(sql, merchantId, opts = {}) {
           seo_keywords = ${result.services},
           seo_enrichment_status = 'enriched',
           seo_enriched_at = NOW(),
-          seo_source_url = ${normalizedUrl},
+          seo_source_url = ${finalSourceUrl},
           promo_description = CASE
             WHEN COALESCE(TRIM(promo_description), '') = '' THEN ${result.seo_summary}
             ELSE promo_description
@@ -406,7 +821,7 @@ async function enrichMerchantSeo(sql, merchantId, opts = {}) {
 
     return {
       status: 'enriched',
-      sourceUrl: normalizedUrl,
+      sourceUrl: finalSourceUrl,
       niche_headline: result.niche_headline,
       seo_summary: result.seo_summary,
       services: result.services
@@ -429,9 +844,14 @@ async function enrichMerchantSeo(sql, merchantId, opts = {}) {
 module.exports = {
   DEFAULT_GEMINI_MODEL,
   normalizeMerchantWebsite,
+  normalizePublicProfileUrl,
+  buildEnrichmentSourceKey,
   discoverSubpagesAndText,
   parseJsonPayload,
   validateEnrichmentResult,
   extractSeoWithGemini,
+  extractSeoWithGoogleSearch,
+  discoverOpenDataAndProfileContext,
+  extractSeoFromVerifiedContext,
   enrichMerchantSeo
 };

@@ -20,6 +20,7 @@
  */
 
 const { neon } = require('@neondatabase/serverless');
+const { buildMerchantIndexNowUrls, pingIndexNowUrls } = require('../lib/_merchant-slug');
 
 module.exports = async (req, res) => {
   // ── Security: only Vercel Cron or manual trigger with secret ──
@@ -43,12 +44,14 @@ module.exports = async (req, res) => {
     //   - next_billing_date < NOW()                 (that date has passed)
     //   - account_blocked = false                   (not yet enforced)
     const overduemerchants = await sql`
-      SELECT id, business_name, next_billing_date, stripe_subscription_id
-      FROM "Merchant"
-      WHERE billing_status = 'pending_cancellation'
-        AND next_billing_date IS NOT NULL
-        AND next_billing_date < NOW()
-        AND account_blocked = false
+      SELECT m.id, m.slug, m.business_name, m.business_presence, m.next_billing_date, m.stripe_subscription_id,
+             ml.city
+      FROM "Merchant" m
+      LEFT JOIN "MerchantLocation" ml ON ml.merchant_id = m.id AND ml.is_active = true
+      WHERE m.billing_status = 'pending_cancellation'
+        AND m.next_billing_date IS NOT NULL
+        AND m.next_billing_date < NOW()
+        AND m.account_blocked = false
     `;
 
     if (overduemerchants.length === 0) {
@@ -110,6 +113,15 @@ module.exports = async (req, res) => {
         campaigns_expired: expiredCampaigns.length,
         redemptions_expired: expiredRedemptions.length,
       });
+
+      await pingIndexNowUrls(
+        buildMerchantIndexNowUrls({
+          slug: merchant.slug,
+          businessName: merchant.business_name,
+          businessPresence: merchant.business_presence,
+          city: merchant.city
+        })
+      );
 
       console.log(
         `🚫 Blocked: ${merchant.business_name || merchant.id} ` +
@@ -178,6 +190,7 @@ module.exports = async (req, res) => {
         await sql`
           UPDATE "Merchant"
           SET business_name  = '[Deleted]',
+              slug           = NULL,
               contact_name   = NULL,
               phone          = NULL,
               website        = NULL,
@@ -251,6 +264,7 @@ module.exports = async (req, res) => {
         await sql`
           UPDATE "Merchant"
           SET business_name   = '[Deleted]',
+              slug            = NULL,
               contact_name    = NULL,
               phone           = NULL,
               website         = NULL,

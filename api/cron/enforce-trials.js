@@ -23,6 +23,7 @@ const {
 } = require('../_trial-helpers');
 const { ensureStripeCustomerTaxAddress } = require('../lib/_stripe-tax');
 const { startCommissionAttribution } = require('../lib/_contractor-attribution');
+const { buildMerchantIndexNowUrls, pingIndexNowUrls } = require('../lib/_merchant-slug');
 
 function resolveStripePriceId(tier, billingCycle) {
   const isAnnual = billingCycle === 'annual';
@@ -41,32 +42,10 @@ function resolveStripePriceId(tier, billingCycle) {
   return (isAnnual ? annual[tier] : monthly[tier]) || null;
 }
 
-async function pingIndexNowRemove(businessName, businessPresence, city) {
-  if (!businessName || process.env.NODE_ENV === 'test' || process.env.DISABLE_INDEXNOW === 'true') return;
-  if (!process.env.VERCEL && process.env.NODE_ENV !== 'production') return;
-  try {
-    const slug = String(businessName).toLowerCase().trim().replace(/['’]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-    if (!slug) return;
-    const urls = [`https://www.perkfinity.net/store/${slug}`];
-    if (businessPresence !== 'online') {
-      urls.push('https://www.perkfinity.net/localperks', 'https://www.perkfinity.net/deals/orange-county');
-      const citySlug = String(city || '').toLowerCase().trim().replace(/['’]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-      if (citySlug) {
-        urls.push(`https://www.perkfinity.net/deals/${citySlug}`, `https://www.perkfinity.net/merchants/${citySlug}`);
-      }
-    } else {
-      urls.push('https://www.perkfinity.net/codes');
-    }
-    const key = '4f8b2e9c7a1d6035b8e4c2a9f1d7063e';
-    await fetch('https://api.indexnow.org/indexnow', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json; charset=utf-8' },
-      body: JSON.stringify({ host: 'www.perkfinity.net', key, keyLocation: `https://www.perkfinity.net/${key}.txt`, urlList: [...new Set(urls)] }),
-      signal: AbortSignal.timeout(1500)
-    });
-  } catch (err) {
-    console.warn('[EnforceTrials] IndexNow warning:', err?.message || err);
-  }
+async function pingIndexNowRemove(slug, businessName, businessPresence, city) {
+  if (!slug && !businessName) return;
+  const urls = buildMerchantIndexNowUrls({ slug, businessName, businessPresence, city });
+  await pingIndexNowUrls(urls);
 }
 
 async function runTrialEnforcement(sql, opts = {}) {
@@ -122,7 +101,7 @@ async function runTrialEnforcement(sql, opts = {}) {
 
   // ── STAGE 2: Expired Trial Enforcement (trial_ends_at <= NOW()) ──
   const expiredMerchants = await sql`
-    SELECT m.id, m.business_name, m.business_presence, m.subscription_tier, m.billing_cycle,
+    SELECT m.id, m.slug, m.business_name, m.business_presence, m.subscription_tier, m.billing_cycle,
            m.stripe_customer_id, m.stripe_payment_method_id, m.trial_days, m.trial_ends_at,
            m.trial_paused_reason, m.is_presetup, ml.city
     FROM "Merchant" m
@@ -224,7 +203,7 @@ async function runTrialEnforcement(sql, opts = {}) {
           WHERE id = ${m.id}
         `;
         await sql`UPDATE "Campaign" SET status = 'expired', updated_at = NOW() WHERE merchant_id = ${m.id} AND status = 'active'`;
-        await pingIndexNowRemove(m.business_name, m.business_presence, m.city);
+        await pingIndexNowRemove(m.slug, m.business_name, m.business_presence, m.city);
         const failSubject = `🚨 Action Required: Payment Failed — ${m.business_name} Is Paused`;
         const failHtml = `<p>Hi <strong>${m.business_name}</strong>,</p><p>Your free trial ended and your card on file declined. Your public SEO page and new sign-ups are paused until you update payment in your dashboard.</p>`;
         if (recipients.merchantEmail) await sendTrialAlertEmail({ SibApiV3Sdk, to: recipients.merchantEmail, subject: failSubject, html: failHtml });
@@ -241,7 +220,7 @@ async function runTrialEnforcement(sql, opts = {}) {
             updated_at = NOW()
         WHERE id = ${m.id}
       `;
-      await pingIndexNowRemove(m.business_name, m.business_presence, m.city);
+      await pingIndexNowRemove(m.slug, m.business_name, m.business_presence, m.city);
       const pauseSubject = `🚨 Action Required: Your ${m.business_name} Free Trial Ended — Upgrade to Stay Live`;
       const pauseHtml = `
         <div style="font-family:'Helvetica Neue',Arial,sans-serif;max-width:520px;margin:0 auto;border:1px solid #fecaca;border-radius:14px;overflow:hidden;">
