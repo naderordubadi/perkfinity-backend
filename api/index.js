@@ -2027,7 +2027,7 @@ Working this way is harder and more expensive. The actives still have to earn th
         if (platform === 'app') {
           sponsors = await sql`
             SELECT DISTINCT ON (m.id)
-              m.id, m.business_name, m.business_name as merchant_name, m.updated_at,
+              m.id, m.slug, m.business_name, m.business_name as merchant_name, m.updated_at,
               CASE
                 WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
                 WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
@@ -2065,7 +2065,7 @@ Working this way is harder and more expensive. The actives still have to earn th
         } else {
           sponsors = await sql`
             SELECT DISTINCT ON (m.id)
-              m.id, m.business_name, m.business_name as merchant_name, m.updated_at,
+              m.id, m.slug, m.business_name, m.business_name as merchant_name, m.updated_at,
               CASE
                 WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
                 WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
@@ -4294,6 +4294,7 @@ Working this way is harder and more expensive. The actives still have to earn th
       const campaigns = await sql`
          SELECT DISTINCT ON (m.id)
            m.id as id,
+           m.slug,
            m.updated_at,
            c.id as campaign_id,
            m.business_name as merchant_name,
@@ -5269,7 +5270,7 @@ Working this way is harder and more expensive. The actives still have to earn th
 
       // Bot, crawler & link-preview unfurler filter
       const userAgent = req.headers['user-agent'] || '';
-      if (/bot|googlebot|crawler|spider|robot|crawling|headless|lighthouse|pagespeed|slurp|mediapartners|facebookexternalhit|facebot|whatsapp|slackbot|twitterbot|discordbot|telegrambot|linkedinbot|pinterest|embedly|quora|outbrain|applebot|bingpreview|bytespider|gptbot|chatgpt|claudebot|anthropic|perplexity|ahrefs|semrush|mj12bot|dotbot|petalbot|yandex|baiduspider|duckduckbot|curl\/|wget\/|python-requests|go-http-client/i.test(userAgent)) {
+      if (/bot|googlebot|crawler|spider|robot|crawling|headless|lighthouse|pagespeed|slurp|mediapartners|facebookexternalhit|facebot|^whatsapp\/|slackbot|twitterbot|discordbot|telegrambot|linkedinbot|pinterestbot|pinterest\/0\.|embedly|quora|outbrain|applebot|bingpreview|bytespider|gptbot|chatgpt|claudebot|anthropic|perplexity|ahrefs|semrush|mj12bot|dotbot|petalbot|yandex|baiduspider|duckduckbot|curl\/|wget\/|python-requests|go-http-client/i.test(userAgent)) {
         return send(res, 200, { success: true, ignored: true });
       }
 
@@ -5589,7 +5590,9 @@ Working this way is harder and more expensive. The actives still have to earn th
         phone: 0,
         review_social: 0,
         email: 0,
-        vip_takeover: 0
+        vip_takeover: 0,
+        friend_share: 0,
+        friend_link_open: 0
       };
       const platformCounts = {
         ios: 0,
@@ -5610,6 +5613,11 @@ Working this way is harder and more expensive. The actives still have to earn th
           ? 'map_directions'
           : (row.action_type === 'storefront_view' ? 'view' : row.action_type);
         const src = String(row.source || '');
+
+        if (actType === 'friend_link_open') {
+          actionCounts.friend_link_open++;
+          continue;
+        }
 
         if (actType === 'view') {
           totalViews++;
@@ -5955,7 +5963,9 @@ Working this way is harder and more expensive. The actives still have to earn th
         phone: 0,
         review_social: 0,
         email: 0,
-        vip_takeover: 0
+        vip_takeover: 0,
+        friend_share: 0,
+        friend_link_open: 0
       };
       const platformCounts = { ios: 0, android: 0, app: 0, web: 0 };
       const webSources = { store_seo_pages: 0, city_deal_hubs: 0, web_directory: 0 };
@@ -5967,6 +5977,11 @@ Working this way is harder and more expensive. The actives still have to earn th
           ? 'map_directions'
           : (row.action_type === 'storefront_view' ? 'view' : row.action_type);
         const src = String(row.source || '');
+
+        if (actType === 'friend_link_open') {
+          actionCounts.friend_link_open++;
+          continue;
+        }
 
         if (actType === 'view') {
           totalViews++;
@@ -6130,6 +6145,10 @@ Working this way is harder and more expensive. The actives still have to earn th
             <td style="padding:10px 0;color:#334155;font-weight:600;">✉️ Email Inquiries</td>
             <td style="padding:10px 0;text-align:right;font-weight:800;color:#1e293b;">${(actionCounts.email || 0).toLocaleString()}</td>
           </tr>
+          <tr style="border-bottom:1px solid #f1f5f9;">
+            <td style="padding:10px 0;color:#334155;font-weight:600;">🤝 Friend Offer Shares${actionCounts.friend_link_open > 0 ? ` <span style="font-weight:500;color:#64748b;font-size:12px;">(${actionCounts.friend_link_open.toLocaleString()} friend opens)</span>` : ''}</td>
+            <td style="padding:10px 0;text-align:right;font-weight:800;color:#1e293b;">${(actionCounts.friend_share || 0).toLocaleString()}</td>
+          </tr>
           ${(actionCounts.vip_takeover || takeoverClicks) ? `
           <tr>
             <td style="padding:10px 0;color:#334155;font-weight:600;">👑 VIP Takeover Opens</td>
@@ -6231,19 +6250,21 @@ Working this way is harder and more expensive. The actives still have to earn th
           CASE WHEN m.is_app_sponsored = true AND (m.app_sponsored_until IS NULL OR m.app_sponsored_until >= NOW()) THEN true ELSE false END as is_app_sponsored,
           CASE WHEN m.is_web_sponsored = true AND (m.web_sponsored_until IS NULL OR m.web_sponsored_until >= NOW()) THEN true ELSE false END as is_web_sponsored,
           CASE WHEN m.is_fullpage_sponsored = true AND (m.fullpage_sponsored_until IS NULL OR m.fullpage_sponsored_until >= NOW()) THEN true ELSE false END as is_fullpage_sponsored,
-          COUNT(CASE WHEN c.id IS NOT NULL AND c.action_type NOT IN ('view', 'storefront_view') THEN 1 END)::int as total_actions,
-          COUNT(CASE WHEN c.platform = 'web' AND c.action_type NOT IN ('view', 'storefront_view') THEN 1 END)::int as web_actions,
-          COUNT(CASE WHEN c.platform IN ('ios', 'android', 'app') AND c.action_type NOT IN ('view', 'storefront_view') THEN 1 END)::int as app_actions,
+          COUNT(CASE WHEN c.id IS NOT NULL AND c.action_type NOT IN ('view', 'storefront_view', 'friend_link_open') THEN 1 END)::int as total_actions,
+          COUNT(CASE WHEN c.platform = 'web' AND c.action_type NOT IN ('view', 'storefront_view', 'friend_link_open') THEN 1 END)::int as web_actions,
+          COUNT(CASE WHEN c.platform IN ('ios', 'android', 'app') AND c.action_type NOT IN ('view', 'storefront_view', 'friend_link_open') THEN 1 END)::int as app_actions,
           COUNT(CASE WHEN c.action_type IN ('view', 'storefront_view') THEN 1 END)::int as total_views,
-          COUNT(CASE WHEN c.source IN ('web_store_page', 'web_store_page_vip') THEN 1 END)::int as seo_store_reach,
-          COUNT(CASE WHEN c.source LIKE 'web_deals_city%' THEN 1 END)::int as seo_city_reach,
+          COUNT(CASE WHEN c.source IN ('web_store_page', 'web_store_page_vip') AND c.action_type != 'friend_link_open' THEN 1 END)::int as seo_store_reach,
+          COUNT(CASE WHEN c.source LIKE 'web_deals_city%' AND c.action_type != 'friend_link_open' THEN 1 END)::int as seo_city_reach,
           COUNT(CASE WHEN c.action_type = 'website' THEN 1 END)::int as website_clicks,
           COUNT(CASE WHEN c.action_type = 'order' THEN 1 END)::int as order_clicks,
           COUNT(CASE WHEN c.action_type IN ('map_directions', 'map') THEN 1 END)::int as map_clicks,
           COUNT(CASE WHEN c.action_type = 'phone' THEN 1 END)::int as phone_clicks,
           COUNT(CASE WHEN c.action_type = 'review_social' THEN 1 END)::int as review_clicks,
           COUNT(CASE WHEN c.action_type = 'email' THEN 1 END)::int as email_clicks,
-          COUNT(CASE WHEN c.action_type = 'vip_takeover' THEN 1 END)::int as takeover_clicks
+          COUNT(CASE WHEN c.action_type = 'vip_takeover' THEN 1 END)::int as takeover_clicks,
+          COUNT(CASE WHEN c.action_type = 'friend_share' THEN 1 END)::int as friend_shares,
+          COUNT(CASE WHEN c.action_type = 'friend_link_open' THEN 1 END)::int as friend_link_opens
         FROM "Merchant" m
         LEFT JOIN "MerchantOutboundClick" c 
           ON m.id = c.merchant_id 
@@ -6270,7 +6291,9 @@ Working this way is harder and more expensive. The actives still have to earn th
         phone: 0,
         email: 0,
         map_directions: 0,
-        vip_takeover: 0
+        vip_takeover: 0,
+        friend_share: 0,
+        friend_link_open: 0
       };
 
       const formattedMerchants = summaryRows.map(m => {
@@ -6294,6 +6317,8 @@ Working this way is harder and more expensive. The actives still have to earn th
         networkActionBreakdown.review_social += (m.review_clicks || 0);
         networkActionBreakdown.email += (m.email_clicks || 0);
         networkActionBreakdown.vip_takeover += (m.takeover_clicks || 0);
+        networkActionBreakdown.friend_share += (m.friend_shares || 0);
+        networkActionBreakdown.friend_link_open += (m.friend_link_opens || 0);
 
         return {
           merchant_id: m.merchant_id,
@@ -6321,7 +6346,9 @@ Working this way is harder and more expensive. The actives still have to earn th
             phone: m.phone_clicks || 0,
             review_social: m.review_clicks || 0,
             email: m.email_clicks || 0,
-            vip_takeover: m.takeover_clicks || 0
+            vip_takeover: m.takeover_clicks || 0,
+            friend_share: m.friend_shares || 0,
+            friend_link_open: m.friend_link_opens || 0
           }
         };
       });

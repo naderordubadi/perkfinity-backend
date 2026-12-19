@@ -284,7 +284,7 @@ function buildMonthlyRoiEmailHtml({ businessName, monthLabel, stats, netCross })
           &bull; Store SEO Pages: <strong>${Number(stats.storeSeoPages || 0).toLocaleString()}</strong> &nbsp;|&nbsp;
           City Deal Hubs: <strong>${Number(stats.cityDealHubs || 0).toLocaleString()}</strong><br/>
           &bull; Website / Booking Clicks: <strong>${(Number(stats.websiteClicks || 0) + Number(stats.orderClicks || 0)).toLocaleString()}</strong> &nbsp;|&nbsp;
-          Map Directions &amp; Calls: <strong>${(Number(stats.mapClicks || 0) + Number(stats.phoneClicks || 0)).toLocaleString()}</strong>
+          Map Directions &amp; Calls: <strong>${(Number(stats.mapClicks || 0) + Number(stats.phoneClicks || 0)).toLocaleString()}</strong>${(Number(stats.friendShares || 0) > 0 || Number(stats.friendLinkOpens || 0) > 0) ? `<br/>&bull; Word-of-Mouth Offer Shares: <strong>${Number(stats.friendShares || 0).toLocaleString()}</strong> &nbsp;|&nbsp; Friend Link Opens: <strong>${Number(stats.friendLinkOpens || 0).toLocaleString()}</strong>` : ''}
         </div>
 
         <div style="text-align:center; margin-top:22px;">
@@ -407,15 +407,17 @@ async function runMonthlyRoiDigest(sql, { SibApiV3Sdk, dryRun = false, now = new
     const [clickRow] = await sql`
       SELECT
         COUNT(CASE WHEN action_type IN ('view', 'storefront_view') THEN 1 END)::int AS views,
-        COUNT(CASE WHEN action_type NOT IN ('view', 'storefront_view') THEN 1 END)::int AS actions,
-        COUNT(CASE WHEN platform IN ('ios', 'android', 'app') AND action_type NOT IN ('view', 'storefront_view') THEN 1 END)::int AS app_actions,
-        COUNT(CASE WHEN platform = 'web' AND action_type NOT IN ('view', 'storefront_view') THEN 1 END)::int AS web_actions,
-        COUNT(CASE WHEN platform = 'web' AND source IN ('web_store_page', 'web_store_page_vip') THEN 1 END)::int AS store_seo_pages,
-        COUNT(CASE WHEN platform = 'web' AND source LIKE 'web_deals_city%' THEN 1 END)::int AS city_deal_hubs,
+        COUNT(CASE WHEN action_type NOT IN ('view', 'storefront_view', 'friend_link_open') THEN 1 END)::int AS actions,
+        COUNT(CASE WHEN platform IN ('ios', 'android', 'app') AND action_type NOT IN ('view', 'storefront_view', 'friend_link_open') THEN 1 END)::int AS app_actions,
+        COUNT(CASE WHEN platform = 'web' AND action_type NOT IN ('view', 'storefront_view', 'friend_link_open') THEN 1 END)::int AS web_actions,
+        COUNT(CASE WHEN platform = 'web' AND source IN ('web_store_page', 'web_store_page_vip') AND action_type != 'friend_link_open' THEN 1 END)::int AS store_seo_pages,
+        COUNT(CASE WHEN platform = 'web' AND source LIKE 'web_deals_city%' AND action_type != 'friend_link_open' THEN 1 END)::int AS city_deal_hubs,
         COUNT(CASE WHEN action_type = 'website' THEN 1 END)::int AS website_clicks,
         COUNT(CASE WHEN action_type = 'order' THEN 1 END)::int AS order_clicks,
         COUNT(CASE WHEN action_type IN ('map_directions', 'map') THEN 1 END)::int AS map_clicks,
-        COUNT(CASE WHEN action_type = 'phone' THEN 1 END)::int AS phone_clicks
+        COUNT(CASE WHEN action_type = 'phone' THEN 1 END)::int AS phone_clicks,
+        COUNT(CASE WHEN action_type = 'friend_share' THEN 1 END)::int AS friend_shares,
+        COUNT(CASE WHEN action_type = 'friend_link_open' THEN 1 END)::int AS friend_link_opens
       FROM "MerchantOutboundClick"
       WHERE merchant_id = ${m.id}
         AND created_at >= ${startUtc}
@@ -452,6 +454,8 @@ async function runMonthlyRoiDigest(sql, { SibApiV3Sdk, dryRun = false, now = new
       orderClicks: clickRow?.order_clicks || 0,
       mapClicks: clickRow?.map_clicks || 0,
       phoneClicks: clickRow?.phone_clicks || 0,
+      friendShares: clickRow?.friend_shares || 0,
+      friendLinkOpens: clickRow?.friend_link_opens || 0,
       newMembers: memberRow?.cnt || 0,
       redemptions: redemptionRow?.cnt || 0,
     };
