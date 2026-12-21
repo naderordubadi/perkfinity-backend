@@ -21,7 +21,8 @@ const SOCIAL_OR_DIRECTORY_HOSTS = new Set([
   'twitter.com', 'x.com', 'linkedin.com', 'youtube.com', 'youtu.be',
   'google.com', 'goo.gl', 'g.page', 'maps.google.com', 'maps.app.goo.gl',
   'linktr.ee', 'linktree.com', 'threads.net', 'pinterest.com', 'pin.it',
-  'nextdoor.com', 'tripadvisor.com', 'bbb.org', 'perkfinity.net'
+  'nextdoor.com', 'tripadvisor.com', 'bbb.org', 'perkfinity.net',
+  'doordash.com', 'ubereats.com', 'postmates.com', 'grubhub.com', 'seamless.com', 'slicelife.com'
 ]);
 
 const BLOCKED_OR_PARKED_RE = /\b(access denied|just a moment|checking your browser|attention required|enable javascript and cookies|cf-browser-verification|403 forbidden|404 not found|domain is for sale|buy this domain|this domain may be for sale|coming soon|under construction|parked free|hugedomains|godaddy\.com\/domainsearch|captcha)\b/i;
