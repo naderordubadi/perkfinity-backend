@@ -33,8 +33,10 @@ const {
   enrichMerchantSeo
 } = require('../api/_seo-enrichment');
 const handler = require('../api/index');
+const { buildMerchantIndexNowUrls } = require('../api/lib/_merchant-slug');
 const { classifyMerchantSEO } = require('../../Website-Perkfinity/api/_seo-keywords');
 const { buildStorePageHtml } = require('../../Website-Perkfinity/api/store-page');
+const { buildDealsPageHtml, buildDirectoryPageHtml, buildCodesPageHtml } = require('../../Website-Perkfinity/api/deals-page');
 
 function requestJson(baseUrl, method, urlPath, { headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
@@ -166,6 +168,114 @@ function requestJson(baseUrl, method, urlPath, { headers = {}, body } = {}) {
   }
   console.log('  ✓ UNIT 4: localperks-view.html & codes-view.html JS syntax & SEO search checks passed');
 
+  // ── UNIT 5: PERMANENT SEO ENGINE LOCK SUITE (Prevents Any Future Modifier / Copy Regression) ──
+  {
+    const azStore = {
+      id: 'lock-az',
+      slug: 'a-z-tech-automotive',
+      business_name: 'A-Z Tech Automotive',
+      business_presence: 'hybrid',
+      business_category: 'Home, Auto & Trade',
+      address: 'Visit Us 23672 Via Fabricante',
+      city: 'Mission Viejo',
+      state: 'CA',
+      postal_code: '92691',
+      website: 'https://www.a-ztechautomotive.com/?utm_source=test',
+      welcome_offer_text: 'New Customer Special; $25 Off Any Service of $100 or More',
+      seo_niche_headline: 'Collision Repair, Engine Work & Auto Maintenance',
+      seo_summary: 'Full-service auto repair in Mission Viejo, CA specializing in collision repair, engine and transmission work, brakes, and routine maintenance since 1988.',
+      seo_keywords: ['Cafes', 'Bakery & Desserts', 'collision repair', 'auto body repair', 'auto paint repair', 'frame repair', 'engine repair', 'brake repair & maintenance']
+    };
+    const azSeo = classifyMerchantSEO(azStore);
+    const azHtml = buildStorePageHtml(azStore, []);
+    const azAbout = (azHtml.match(/class="store-seo-overview-text">([\s\S]*?)<\/p>/) || [])[1] || '';
+    const azFaqs = [...azHtml.matchAll(/class="store-faq-(?:q|a)">(?:<span>)?([\s\S]*?)(?:<\/span>)?<\/(?:summary|p)>/g)].map(x => x[1]).join(' ');
+    const azVisible = `${azAbout} ${azFaqs}`;
+
+    assert(azSeo.pageTitle.length <= 68 && azSeo.pageTitle.includes('Deals in Mission Viejo, CA'), `Title lock failed: ${azSeo.pageTitle}`);
+    assert(!/\bDeals\b/i.test(azSeo.h1Subtitle), `Visible H1 subtitle must stay classy without "Deals": ${azSeo.h1Subtitle}`);
+    assert(!/& CA\b/.test(azSeo.metaDescription), `State comma corruption in meta: ${azSeo.metaDescription}`);
+    assert(/\bauto repair\b/i.test(azVisible) && /\bcollision\b/i.test(azVisible), 'Both broad "auto repair" and specific "collision" must appear in visible copy');
+    for (const mod of ['deals', 'offers', 'specials', 'coupons', 'discounts', 'promo codes', 'promotion']) {
+      assert(new RegExp(mod, 'i').test(azVisible), `Local/Hybrid store visible copy missing locked search term "${mod}"`);
+    }
+    assert(!/Bakery|Cafes|Visit Us|utm_source/i.test(azVisible), `Dropdown category or noisy URL/address leaked into visible copy: ${azVisible}`);
+
+    const socialOnlyStore = {
+      id: 'lock-social',
+      slug: 'jtp-consulting',
+      business_name: 'JTP Consulting as it is',
+      business_presence: 'hybrid',
+      business_category: 'Professional & Financial',
+      address: 'P.O Box 6155',
+      city: 'Mission Viejo',
+      state: 'CA',
+      postal_code: '92692',
+      website: 'https://www.linkedin.com/in/example?utm_source=share_via&utm_medium=member_android',
+      welcome_offer_text: 'Free Consultation / First Visit',
+      seo_niche_headline: 'Strategic Marketing & PR Advisory',
+      seo_summary: 'Expert advisory practice in Mission Viejo offering strategic marketing, PR, and communications guidance.',
+      seo_keywords: ['Professional & Financial', 'strategic marketing', 'public relations']
+    };
+    const socialHtml = buildStorePageHtml(socialOnlyStore, []);
+    const socialVisible = (socialHtml.match(/<section class="store-seo-details"[\s\S]*?<\/section>/) || [])[0] || '';
+    assert(!/linkedin\.com|utm_source|P\.O Box|at Mission Viejo, CA/i.test(socialVisible), `Social/PO-Box prose guard failed: ${socialVisible}`);
+
+    const onlineBrand = {
+      id: 'lock-online',
+      slug: 'inya-new-york',
+      business_name: 'INYA NEW YORK',
+      business_presence: 'online',
+      business_category: 'Retail & Boutiques',
+      website: 'https://www.inyanewyork.com',
+      welcome_offer_text: '30% Off Your Handbag Purchase',
+      seo_niche_headline: 'Luxury Handbags and Shoulder Bags',
+      seo_summary: 'Online nationwide store offering luxury shoulder bags and handbags for women.',
+      seo_keywords: ['Retail & Boutiques', 'handbags', 'shoulder bags', 'luxury bags']
+    };
+    const onlineHtml = buildStorePageHtml(onlineBrand, []);
+    const onlineVisible = (onlineHtml.match(/<section class="store-seo-details"[\s\S]*?<\/section>/) || [])[0] || '';
+    for (const mod of ['promo codes', 'discount code', 'coupon codes', 'deals', 'special offers', 'discounts']) {
+      assert(new RegExp(mod, 'i').test(onlineVisible), `Online brand visible copy missing locked search term "${mod}"`);
+    }
+
+    const cityHtml = buildDealsPageHtml('mission-viejo-ca', [azStore, socialOnlyStore]);
+    const cityTitle = (cityHtml.match(/<title>([\s\S]*?)<\/title>/) || [])[1] || '';
+    const cityMeta = (cityHtml.match(/<meta name="description" content="([^"]*)"/) || [])[1] || '';
+    const cityH1 = (cityHtml.match(/<h1[^>]*>([\s\S]*?)<\/h1>/) || [])[1] || '';
+    assert(cityTitle.replace(/&amp;/g, '&').length <= 68, `City title > 68c: ${cityTitle}`);
+    assert(cityMeta.replace(/&amp;/g, '&').length <= 265, `City meta > 265c: ${cityMeta}`);
+    assert(cityHtml.includes('href="https://www.perkfinity.net/deals/mission-viejo-ca"'), 'City canonical must use /deals/mission-viejo-ca');
+    assert(azHtml.includes('href="/deals/mission-viejo-ca"'), 'Store breadcrumb must link to /deals/mission-viejo-ca');
+    assert(!azHtml.includes('href="/deals/mission-viejo"'), 'Store breadcrumb must never link to state-less /deals/mission-viejo');
+
+    const indexNowUrls = buildMerchantIndexNowUrls({
+      slug: 'a-z-tech-automotive',
+      businessName: 'A-Z Tech Automotive',
+      businessPresence: 'hybrid',
+      city: 'Mission Viejo',
+      state: 'CA'
+    });
+    assert(indexNowUrls.includes('https://www.perkfinity.net/deals/mission-viejo-ca'), 'IndexNow must emit /deals/mission-viejo-ca');
+    assert(!indexNowUrls.includes('https://www.perkfinity.net/deals/mission-viejo'), 'IndexNow must never emit state-less /deals/mission-viejo');
+
+    for (const mod of ['Deals', 'Offers', 'Coupons', 'Specials']) {
+      assert(cityTitle.includes(mod), `City <title> missing locked modifier "${mod}": ${cityTitle}`);
+    }
+    assert(/Deals/i.test(cityH1) && /Offers/i.test(cityH1), `City <h1> must include both Deals and Offers: ${cityH1}`);
+    assert(/Deals &amp; Offers in Mission Viejo, CA/.test(cityHtml), 'City directory <h3> headings must include "Deals & Offers"');
+
+    // Lock against "$1" / "$&" / "$'" regex backreference corruption in SSR script & JSON-LD hydration!
+    for (const rendered of [cityHtml, buildDirectoryPageHtml([azStore]), buildCodesPageHtml([azStore, onlineBrand])]) {
+      [...rendered.matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/gi)].forEach(s => {
+        if (s[1].includes('src=')) return;
+        if (s[1].includes('ld+json')) JSON.parse(s[2]);
+        else new vm.Script(s[2]);
+      });
+    }
+  }
+  console.log('  ✓ UNIT 5: Permanent SEO Engine Lock Suite (modifiers, broad-head, category/URL/address guards) passed');
+
   // ── LIVE DEV DB E2E SCENARIOS ────────────────────────────────────────────
   const createdMerchantIds = [];
   const server = http.createServer(async (req, res) => {
@@ -272,7 +382,21 @@ function requestJson(baseUrl, method, urlPath, { headers = {}, body } = {}) {
     assert(!storeHtml.includes('Services &amp; Specialties'), 'Store page must not render visible 10-chip keyword cloud');
     assert(visHtmlDecoded.includes(pubMerchant.seo_niche_headline), 'Visible <h1>/DOM must include enriched niche headline');
     assert(visHtmlDecoded.toLowerCase().includes(pubMerchant.seo_keywords[0].toLowerCase()), 'Visible HTML must include extracted primary service');
-    console.log('  ✓ E2E-4: Public API projection & SSR store-page HTML confirmed clean 4-layer live SEO');
+
+    // Verify backend city-counts and city+state local-merchants?city_slug=mission-viejo-ca
+    const rCounts = await requestJson(baseUrl, 'GET', '/api/v1/public/city-counts');
+    assert.strictEqual(rCounts.status, 200);
+    assert(Array.isArray(rCounts.json.data) && rCounts.json.data.some(c => c.slug === 'mission-viejo-ca' && c.state === 'CA'), 'city-counts must emit slug: "mission-viejo-ca"');
+    assert(!rCounts.json.data.some(c => c.slug === 'mission-viejo'), 'city-counts must not emit state-less slug');
+
+    const rCityState = await requestJson(baseUrl, 'GET', '/api/v1/public/local-merchants?city_slug=mission-viejo-ca');
+    assert.strictEqual(rCityState.status, 200);
+    assert(Array.isArray(rCityState.json.data) && rCityState.json.data.some(m => m.id === id1), 'local-merchants?city_slug=mission-viejo-ca must return Mission Viejo, CA store');
+    const rWrongState = await requestJson(baseUrl, 'GET', '/api/v1/public/local-merchants?city_slug=mission-viejo-tx');
+    assert.strictEqual(rWrongState.status, 200);
+    assert(!rWrongState.json.data.some(m => m.id === id1), 'local-merchants?city_slug=mission-viejo-tx must exclude Mission Viejo, CA store');
+
+    console.log('  ✓ E2E-4: Public API projection, city+state endpoints & SSR store-page HTML confirmed clean 4-layer live SEO');
 
     // E2E-5: Real No-Website Business (Yelp/Maps Grounded Google Search Fallback) + Same-City Slug Disambiguation
     const rNoWeb = await requestJson(baseUrl, 'POST', '/api/v1/admin/merchants/presetup', {

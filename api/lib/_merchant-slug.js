@@ -141,7 +141,7 @@ async function pingIndexNowUrls(urls) {
   }
 }
 
-function buildMerchantIndexNowUrls({ slug, businessName, businessPresence, city }) {
+function buildMerchantIndexNowUrls({ slug, businessName, businessPresence, city, state }) {
   const storeSlug = slug || slugifySeo(businessName);
   if (!storeSlug) return [];
 
@@ -152,8 +152,9 @@ function buildMerchantIndexNowUrls({ slug, businessName, businessPresence, city 
     urls.push('https://www.perkfinity.net/locations');
     const cleanCity = String(city || '').split(',')[0].trim();
     const citySlug = slugifySeo(cleanCity);
+    const stateSlug = slugifySeo(String(state || 'CA').trim()) || 'ca';
     if (citySlug && !citySlug.endsWith('-county')) {
-      urls.push(`https://www.perkfinity.net/deals/${citySlug}`);
+      urls.push(`https://www.perkfinity.net/deals/${citySlug}-${stateSlug}`);
     }
   }
   if (isOnlineOnly || businessPresence === 'hybrid') {
@@ -170,7 +171,7 @@ async function notifyIndexNowForMerchant(sql, merchantId, opts = {}) {
   try {
     const [m] = await sql`
       SELECT m.slug, m.business_name, m.business_presence, m.is_hidden, m.account_blocked,
-             m.application_status, m.billing_status, l.city
+             m.application_status, m.billing_status, l.city, l.state
       FROM "Merchant" m
       LEFT JOIN "MerchantLocation" l ON l.merchant_id = m.id AND l.is_active = true
       WHERE m.id = ${merchantId}
@@ -191,7 +192,8 @@ async function notifyIndexNowForMerchant(sql, merchantId, opts = {}) {
       slug: storeSlug,
       businessName: m.business_name,
       businessPresence: m.business_presence,
-      city: m.city
+      city: m.city,
+      state: m.state
     });
     await pingIndexNowUrls(urlList);
   } catch (err) {

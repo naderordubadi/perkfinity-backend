@@ -2190,14 +2190,21 @@ Working this way is harder and more expensive. The actives still have to earn th
         ORDER BY UPPER(TRIM(COALESCE(NULLIF(l.state, ''), 'CA'))) ASC, TRIM(SPLIT_PART(l.city, ',', 1)) ASC
       `;
       const cities = rows
-        .map(r => ({
-          city: r.city,
-          state: r.state || 'CA',
-          slug: slugifySeo(r.city),
-          count: Number(r.count || 0),
-          lastmod: r.lastmod || null
-        }))
-        .filter(r => r.slug && !r.slug.endsWith('-county') && r.count > 0);
+        .map(r => {
+          const cityBaseSlug = slugifySeo(r.city);
+          const stateCode = String(r.state || 'CA').trim().toUpperCase();
+          const stateSlug = slugifySeo(stateCode) || 'ca';
+          const hubSlug = (cityBaseSlug && !cityBaseSlug.endsWith('-county')) ? `${cityBaseSlug}-${stateSlug}` : '';
+          return {
+            city: r.city,
+            state: stateCode,
+            city_slug: cityBaseSlug,
+            slug: hubSlug,
+            count: Number(r.count || 0),
+            lastmod: r.lastmod || null
+          };
+        })
+        .filter(r => r.slug && r.count > 0);
 
       res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=300, stale-while-revalidate=3600');
       res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=300, stale-while-revalidate=3600');
@@ -2486,44 +2493,96 @@ Working this way is harder and more expensive. The actives still have to earn th
           merchants = [];
         }
       } else if (citySlugParam) {
-        // City-scoped SSR lookup for /deals/:city (~4-15 KB transfer instead of full nationwide feed)
-        merchants = await sql`
-          SELECT m.id,m.slug,m.business_name,m.updated_at,
-                 CASE
-                   WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
-                   WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
-                   WHEN m.logo_url LIKE 'https://%' THEN m.logo_url
-                   ELSE '__custom__'
-                 END AS logo_url,
-                 CASE
-                   WHEN m.cover_photo_url IS NULL OR m.cover_photo_url = '' THEN NULL
-                   WHEN m.cover_photo_url LIKE 'http://%' THEN REPLACE(m.cover_photo_url, 'http://', 'https://')
-                   WHEN m.cover_photo_url LIKE 'https://%' THEN m.cover_photo_url
-                   ELSE '__custom__'
-                 END AS cover_photo_url,
-                 m.business_presence,m.business_category,
-                 m.is_fullpage_sponsored,m.fullpage_sponsored_until,
-                 CASE
-                   WHEN m.promo_banner_url IS NULL OR m.promo_banner_url = '' THEN NULL
-                   WHEN m.promo_banner_url LIKE 'http://%' THEN REPLACE(m.promo_banner_url, 'http://', 'https://')
-                   WHEN m.promo_banner_url LIKE 'https://%' THEN m.promo_banner_url
-                   ELSE '__custom__'
-                 END AS promo_banner_url,
-                 m.promo_description,
-                 m.seo_niche_headline,m.seo_summary,m.seo_keywords,
-                 m.rating_score,m.rating_count,m.rating_platform,m.website,m.order_url,m.review_url,m.public_phone,m.public_email,
-                 COALESCE(m.welcome_offer_text,(SELECT c.title FROM "Campaign" c WHERE c.merchant_id=m.id AND c.status='active' AND c.campaign_type='initial' ORDER BY c.created_at ASC LIMIT 1)) AS welcome_offer_text,
-                 l.id AS location_id,
-                 CASE WHEN m.business_presence = 'mobile' THEN NULL ELSE l.address END AS address,
-                 l.city,l.state,l.postal_code,l.latitude,l.longitude,l.geocode_precision,
-                 (SELECT q2.public_code FROM "QrCode" q2 WHERE q2.merchant_id=m.id AND q2.status='active' LIMIT 1) AS qr_public_code
-          FROM "Merchant" m LEFT JOIN "MerchantLocation" l ON l.merchant_id=m.id AND l.is_active=true
-          WHERE m.business_presence IN ('physical','mobile','hybrid') AND m.account_blocked=false
-            AND (m.application_status IS NULL OR m.application_status = 'approved')
-            AND m.business_name != '[Deleted]'
-            AND m.is_hidden = false
-            AND TRIM(BOTH '-' FROM REGEXP_REPLACE(LOWER(REGEXP_REPLACE(SPLIT_PART(COALESCE(l.city, ''), ',', 1), '[''’]', '', 'g')), '[^a-z0-9]+', '-', 'g')) = ${citySlugParam}
-          ORDER BY LOWER(m.business_name) ASC LIMIT 500`;
+        // City+State-scoped SSR lookup for /deals/:city-:state (~4-15 KB transfer instead of full nationwide feed)
+        const VALID_US_STATE_SLUGS = new Set([
+          'al','ak','az','ar','ca','co','ct','de','dc','fl','ga','hi','id','il','in','ia',
+          'ks','ky','la','me','md','ma','mi','mn','ms','mo','mt','ne','nv','nh','nj','nm',
+          'ny','nc','nd','oh','ok','or','pa','ri','sc','sd','tn','tx','ut','vt','va','wa',
+          'wv','wi','wy'
+        ]);
+        const csMatch = !citySlugParam.endsWith('-county') ? citySlugParam.match(/^(.+)-([a-z]{2})$/) : null;
+        const parsedBaseCity = (csMatch && VALID_US_STATE_SLUGS.has(csMatch[2])) ? csMatch[1] : null;
+        const parsedStateUpper = parsedBaseCity ? csMatch[2].toUpperCase() : null;
+
+        if (parsedBaseCity && parsedStateUpper) {
+          merchants = await sql`
+            SELECT m.id,m.slug,m.business_name,m.updated_at,
+                   CASE
+                     WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
+                     WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
+                     WHEN m.logo_url LIKE 'https://%' THEN m.logo_url
+                     ELSE '__custom__'
+                   END AS logo_url,
+                   CASE
+                     WHEN m.cover_photo_url IS NULL OR m.cover_photo_url = '' THEN NULL
+                     WHEN m.cover_photo_url LIKE 'http://%' THEN REPLACE(m.cover_photo_url, 'http://', 'https://')
+                     WHEN m.cover_photo_url LIKE 'https://%' THEN m.cover_photo_url
+                     ELSE '__custom__'
+                   END AS cover_photo_url,
+                   m.business_presence,m.business_category,
+                   m.is_fullpage_sponsored,m.fullpage_sponsored_until,
+                   CASE
+                     WHEN m.promo_banner_url IS NULL OR m.promo_banner_url = '' THEN NULL
+                     WHEN m.promo_banner_url LIKE 'http://%' THEN REPLACE(m.promo_banner_url, 'http://', 'https://')
+                     WHEN m.promo_banner_url LIKE 'https://%' THEN m.promo_banner_url
+                     ELSE '__custom__'
+                   END AS promo_banner_url,
+                   m.promo_description,
+                   m.seo_niche_headline,m.seo_summary,m.seo_keywords,
+                   m.rating_score,m.rating_count,m.rating_platform,m.website,m.order_url,m.review_url,m.public_phone,m.public_email,
+                   COALESCE(m.welcome_offer_text,(SELECT c.title FROM "Campaign" c WHERE c.merchant_id=m.id AND c.status='active' AND c.campaign_type='initial' ORDER BY c.created_at ASC LIMIT 1)) AS welcome_offer_text,
+                   l.id AS location_id,
+                   CASE WHEN m.business_presence = 'mobile' THEN NULL ELSE l.address END AS address,
+                   l.city,l.state,l.postal_code,l.latitude,l.longitude,l.geocode_precision,
+                   (SELECT q2.public_code FROM "QrCode" q2 WHERE q2.merchant_id=m.id AND q2.status='active' LIMIT 1) AS qr_public_code
+            FROM "Merchant" m LEFT JOIN "MerchantLocation" l ON l.merchant_id=m.id AND l.is_active=true
+            WHERE m.business_presence IN ('physical','mobile','hybrid') AND m.account_blocked=false
+              AND (m.application_status IS NULL OR m.application_status = 'approved')
+              AND m.business_name != '[Deleted]'
+              AND m.is_hidden = false
+              AND TRIM(BOTH '-' FROM REGEXP_REPLACE(LOWER(REGEXP_REPLACE(SPLIT_PART(COALESCE(l.city, ''), ',', 1), '[''’]', '', 'g')), '[^a-z0-9]+', '-', 'g')) = ${parsedBaseCity}
+              AND UPPER(TRIM(COALESCE(NULLIF(l.state, ''), 'CA'))) = ${parsedStateUpper}
+            ORDER BY LOWER(m.business_name) ASC LIMIT 500`;
+        } else {
+          // Base city_slug lookup (used solely to resolve legacy state-less /deals/:city 308 redirects)
+          merchants = await sql`
+            SELECT m.id,m.slug,m.business_name,m.updated_at,
+                   CASE
+                     WHEN m.logo_url IS NULL OR m.logo_url = '' THEN NULL
+                     WHEN m.logo_url LIKE 'http://%' THEN REPLACE(m.logo_url, 'http://', 'https://')
+                     WHEN m.logo_url LIKE 'https://%' THEN m.logo_url
+                     ELSE '__custom__'
+                   END AS logo_url,
+                   CASE
+                     WHEN m.cover_photo_url IS NULL OR m.cover_photo_url = '' THEN NULL
+                     WHEN m.cover_photo_url LIKE 'http://%' THEN REPLACE(m.cover_photo_url, 'http://', 'https://')
+                     WHEN m.cover_photo_url LIKE 'https://%' THEN m.cover_photo_url
+                     ELSE '__custom__'
+                   END AS cover_photo_url,
+                   m.business_presence,m.business_category,
+                   m.is_fullpage_sponsored,m.fullpage_sponsored_until,
+                   CASE
+                     WHEN m.promo_banner_url IS NULL OR m.promo_banner_url = '' THEN NULL
+                     WHEN m.promo_banner_url LIKE 'http://%' THEN REPLACE(m.promo_banner_url, 'http://', 'https://')
+                     WHEN m.promo_banner_url LIKE 'https://%' THEN m.promo_banner_url
+                     ELSE '__custom__'
+                   END AS promo_banner_url,
+                   m.promo_description,
+                   m.seo_niche_headline,m.seo_summary,m.seo_keywords,
+                   m.rating_score,m.rating_count,m.rating_platform,m.website,m.order_url,m.review_url,m.public_phone,m.public_email,
+                   COALESCE(m.welcome_offer_text,(SELECT c.title FROM "Campaign" c WHERE c.merchant_id=m.id AND c.status='active' AND c.campaign_type='initial' ORDER BY c.created_at ASC LIMIT 1)) AS welcome_offer_text,
+                   l.id AS location_id,
+                   CASE WHEN m.business_presence = 'mobile' THEN NULL ELSE l.address END AS address,
+                   l.city,l.state,l.postal_code,l.latitude,l.longitude,l.geocode_precision,
+                   (SELECT q2.public_code FROM "QrCode" q2 WHERE q2.merchant_id=m.id AND q2.status='active' LIMIT 1) AS qr_public_code
+            FROM "Merchant" m LEFT JOIN "MerchantLocation" l ON l.merchant_id=m.id AND l.is_active=true
+            WHERE m.business_presence IN ('physical','mobile','hybrid') AND m.account_blocked=false
+              AND (m.application_status IS NULL OR m.application_status = 'approved')
+              AND m.business_name != '[Deleted]'
+              AND m.is_hidden = false
+              AND TRIM(BOTH '-' FROM REGEXP_REPLACE(LOWER(REGEXP_REPLACE(SPLIT_PART(COALESCE(l.city, ''), ',', 1), '[''’]', '', 'g')), '[^a-z0-9]+', '-', 'g')) = ${citySlugParam}
+            ORDER BY LOWER(m.business_name) ASC LIMIT 500`;
+        }
       } else if (q && cities.length > 0 && zips.length > 0) {
         merchants = await sql`
           SELECT m.id,m.slug,m.business_name,m.updated_at,

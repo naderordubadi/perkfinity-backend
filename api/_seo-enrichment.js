@@ -29,6 +29,8 @@ const BLOCKED_OR_PARKED_RE = /\b(access denied|just a moment|checking your brows
 
 const BANNED_OUTPUT_RE = /\b(cloudflare|access denied|403 forbidden|404 not found|just a moment|captcha|enable javascript|domain is for sale|coming soon|under construction|lorem ipsum|example\.com)\b/i;
 
+const RAW_DROPDOWN_CATEGORY_RE = /^(?:restaurants?\s*&\s*dining|cafes?,?\s*bakery\s*&\s*desserts?|bakery\s*&\s*desserts?|cafes|grocery\s*&\s*gourmet\s*market|hair\s*&\s*barber\s*shops?|beauty,?\s*spa\s*&\s*wellness|fitness\s*&\s*movement|education\s*&\s*learning|health\s*&\s*medical|retail\s*&\s*boutiques?|professional\s*&\s*financial|home,?\s*auto\s*&\s*trade|pet\s*care\s*&\s*services?|entertainment\s*&\s*recreation|photography\s*&\s*creative|online\s*shopping\s*&\s*brand\s*perks|local\s*dining\s*&\s*retail|other)$/i;
+
 const SUBPAGE_INTENT_RE = /\b(service|services|treatment|treatments|cosmetic|menu|menus|order|food|catering|kitchen|pizza|cuisine|procedure|procedures|specialt|specialties|product|products|pricing|about|care|aesthetic|laser|dental|facial|package)\b/i;
 const SUBPAGE_SKIP_RE = /\.(pdf|jpg|jpeg|png|gif|webp|svg|mp4|zip)(\?|#|$)|\/(login|signin|sign-in|cart|checkout|account|privacy|terms|cookie|wp-admin|wp-login|tel:|mailto:)/i;
 
@@ -227,7 +229,7 @@ async function extractSeoFromVerifiedContext({ merchant, openFacts = [], apiKey,
 
   const contextBlock = [
     `- Business Name: "${bName}"`,
-    category ? `- Business Category: "${category}"` : '',
+    category ? `- Broad Directory Bucket (use ONLY the sub-type matching the business name/offer; never assume unrelated words from a combined bucket like "Bakery" on a juice bar): "${category}"` : '',
     cleanCity ? `- Location: ${[cleanCity, cleanState].filter(Boolean).join(', ')}` : '- Presence: Online / Nationwide',
     offer ? `- Verified Member Offer: "${offer}"` : '',
     hasRealBio ? `- Merchant-Provided Business Description: "${bio.slice(0, 900)}"` : '',
@@ -244,23 +246,28 @@ async function extractSeoFromVerifiedContext({ merchant, openFacts = [], apiKey,
     `1. "entity_verified": true | false`,
     `2. "niche_headline": concise 3-7 word classy specialty label grounded strictly in the facts above (e.g., "Fresh Juices, Smoothies & Cafe", "Private Hair Salon & Grooming Studio", "Wildcrafted Sea Moss & Wellness"). Do NOT include the business name, city, prices, or the word "Deals".`,
     `3. "seo_summary": 1-2 natural, inviting factual sentences (max 235 characters total, first sentence <= 105 characters) describing what "${bName}" offers based strictly on the facts above. No cheesy hype and no invented claims.`,
-    `4. "services": array of 5-9 concrete search terms grounded strictly in their stated category, offer, bio, and profile facts (combining broad category terms locals search and specific offerings stated above).`,
+    `4. "services": array of 5-9 concrete search terms grounded strictly in their stated category, offer, bio, and profile facts (combining broad category terms locals search and specific offerings stated above). Do NOT copy raw multi-part Business Category dropdown labels (such as "Bakery & Desserts" or "Home, Auto & Trade") into services.`,
     `5. "confidence": "high" | "medium" | "low".`
   ].join('\n');
 
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey
-    },
-    body: JSON.stringify({
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      generationConfig: { temperature: 0.1 }
-    }),
-    signal: AbortSignal.timeout(timeoutMs)
-  });
+  let res;
+  try {
+    res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.1 }
+      }),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch (err) {
+    return { ok: false, reason: 'gemini_ctx_timeout', detail: String(err?.message || err).slice(0, 120) };
+  }
 
   if (!res.ok) {
     const errSnippet = await res.text().catch(() => '');
@@ -415,6 +422,7 @@ function validateEnrichmentResult(parsed, merchant = {}) {
     const cleanKw = sanitizeOutputText(item, 48).replace(/[.,;:|]+$/g, '').trim();
     if (!cleanKw || cleanKw.length < 2) continue;
     if (BANNED_OUTPUT_RE.test(cleanKw)) continue;
+    if (RAW_DROPDOWN_CATEGORY_RE.test(cleanKw)) continue;
     const key = cleanKw.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -602,19 +610,24 @@ async function extractSeoWithGoogleSearch({ merchant, apiKey, model = DEFAULT_GE
   ].join('\n');
 
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey
-    },
-    body: JSON.stringify({
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      tools: [{ googleSearch: {} }],
-      generationConfig: { temperature: 0.1 }
-    }),
-    signal: AbortSignal.timeout(timeoutMs)
-  });
+  let res;
+  try {
+    res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        tools: [{ googleSearch: {} }],
+        generationConfig: { temperature: 0.1 }
+      }),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch (err) {
+    return { ok: false, reason: 'gemini_search_timeout', detail: String(err?.message || err).slice(0, 120) };
+  }
 
   if (!res.ok) {
     const errSnippet = await res.text().catch(() => '');
@@ -731,7 +744,7 @@ async function enrichMerchantSeo(sql, merchantId, opts = {}) {
 
     // 2. Tier 2: Grounded Google Search / Maps / Yelp fallback (active whenever AI Studio key has Search Grounding quota)
     if ((!result || !result.ok) && (!customExtractor || customSearchExtractor)) {
-      const searchTimeout = normalizedUrl ? Math.max(3500, Math.floor(timeoutMs * 0.55)) : Math.max(4000, timeoutMs - 2000);
+      const searchTimeout = Math.min(5200, Math.max(3500, Math.floor(timeoutMs * 0.52)));
       const searchRes = customSearchExtractor
         ? await customSearchExtractor({ merchant: m, apiKey })
         : await extractSeoWithGoogleSearch({
