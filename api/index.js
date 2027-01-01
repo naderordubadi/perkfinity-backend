@@ -11542,21 +11542,30 @@ Working this way is harder and more expensive. The actives still have to earn th
 
         const tier = session.metadata?.sponsor_tier;
         const subId = typeof session.subscription === 'string' ? session.subscription : (session.subscription?.id || null);
+        let periodEndIso = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+        if (subId) {
+          try {
+            const subObj = await stripeClient.subscriptions.retrieve(subId);
+            const cpe = subObj.current_period_end || subObj.items?.data?.[0]?.current_period_end;
+            if (cpe) periodEndIso = new Date(cpe * 1000).toISOString();
+          } catch (_) {}
+        }
 
         if (tier === 'fullpage') {
           await sql`
             UPDATE "Merchant"
             SET is_fullpage_sponsored = true,
-                fullpage_sponsored_until = NOW() + INTERVAL '30 days',
+                fullpage_sponsored_until = ${periodEndIso},
                 stripe_fullpage_sponsor_subscription_id = COALESCE(${subId}, stripe_fullpage_sponsor_subscription_id),
                 updated_at = NOW()
             WHERE id = ${merchantId}
           `;
+          await notifyIndexNowForMerchant(sql, merchantId);
         } else if (tier === 'web') {
           await sql`
             UPDATE "Merchant"
             SET is_web_sponsored = true,
-                web_sponsored_until = NOW() + INTERVAL '30 days',
+                web_sponsored_until = ${periodEndIso},
                 stripe_web_sponsor_subscription_id = COALESCE(${subId}, stripe_web_sponsor_subscription_id),
                 updated_at = NOW()
             WHERE id = ${merchantId}
@@ -11565,7 +11574,7 @@ Working this way is harder and more expensive. The actives still have to earn th
           await sql`
             UPDATE "Merchant"
             SET is_app_sponsored = true,
-                app_sponsored_until = NOW() + INTERVAL '30 days',
+                app_sponsored_until = ${periodEndIso},
                 stripe_app_sponsor_subscription_id = COALESCE(${subId}, stripe_app_sponsor_subscription_id),
                 updated_at = NOW()
             WHERE id = ${merchantId}
@@ -11575,8 +11584,8 @@ Working this way is harder and more expensive. The actives still have to earn th
             UPDATE "Merchant"
             SET is_web_sponsored = true,
                 is_app_sponsored = true,
-                web_sponsored_until = NOW() + INTERVAL '30 days',
-                app_sponsored_until = NOW() + INTERVAL '30 days',
+                web_sponsored_until = ${periodEndIso},
+                app_sponsored_until = ${periodEndIso},
                 stripe_bundle_sponsor_subscription_id = COALESCE(${subId}, stripe_bundle_sponsor_subscription_id),
                 updated_at = NOW()
             WHERE id = ${merchantId}

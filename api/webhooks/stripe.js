@@ -434,15 +434,18 @@ module.exports = async (req, res) => {
           if (isSponsorship) {
             let updateSql;
             if (sponsorTier === 'bundle') {
-              updateSql = sql`UPDATE "Merchant" SET is_app_sponsored = true, app_sponsored_until = ${currentPeriodEnd}, is_web_sponsored = true, web_sponsored_until = ${currentPeriodEnd}, stripe_bundle_sponsor_subscription_id = COALESCE(stripe_bundle_sponsor_subscription_id, ${activeSubId}) WHERE id = ${merchant.id}`;
+              updateSql = sql`UPDATE "Merchant" SET is_app_sponsored = true, app_sponsored_until = ${currentPeriodEnd}, is_web_sponsored = true, web_sponsored_until = ${currentPeriodEnd}, stripe_bundle_sponsor_subscription_id = COALESCE(${activeSubId}, stripe_bundle_sponsor_subscription_id) WHERE id = ${merchant.id}`;
             } else if (sponsorTier === 'app') {
-              updateSql = sql`UPDATE "Merchant" SET is_app_sponsored = true, app_sponsored_until = ${currentPeriodEnd}, stripe_app_sponsor_subscription_id = COALESCE(stripe_app_sponsor_subscription_id, ${activeSubId}) WHERE id = ${merchant.id}`;
+              updateSql = sql`UPDATE "Merchant" SET is_app_sponsored = true, app_sponsored_until = ${currentPeriodEnd}, stripe_app_sponsor_subscription_id = COALESCE(${activeSubId}, stripe_app_sponsor_subscription_id) WHERE id = ${merchant.id}`;
             } else if (sponsorTier === 'web') {
-              updateSql = sql`UPDATE "Merchant" SET is_web_sponsored = true, web_sponsored_until = ${currentPeriodEnd}, stripe_web_sponsor_subscription_id = COALESCE(stripe_web_sponsor_subscription_id, ${activeSubId}) WHERE id = ${merchant.id}`;
+              updateSql = sql`UPDATE "Merchant" SET is_web_sponsored = true, web_sponsored_until = ${currentPeriodEnd}, stripe_web_sponsor_subscription_id = COALESCE(${activeSubId}, stripe_web_sponsor_subscription_id) WHERE id = ${merchant.id}`;
             } else if (sponsorTier === 'fullpage') {
-              updateSql = sql`UPDATE "Merchant" SET is_fullpage_sponsored = true, fullpage_sponsored_until = ${currentPeriodEnd}, stripe_fullpage_sponsor_subscription_id = COALESCE(stripe_fullpage_sponsor_subscription_id, ${activeSubId}), updated_at = NOW() WHERE id = ${merchant.id}`;
+              updateSql = sql`UPDATE "Merchant" SET is_fullpage_sponsored = true, fullpage_sponsored_until = ${currentPeriodEnd}, stripe_fullpage_sponsor_subscription_id = COALESCE(${activeSubId}, stripe_fullpage_sponsor_subscription_id), updated_at = NOW() WHERE id = ${merchant.id}`;
             }
             if (updateSql) await updateSql;
+            if (sponsorTier === 'fullpage') {
+              await notifyIndexNowForMerchant(sql, merchant.id);
+            }
             console.log(`[Stripe] Sponsorship invoice paid for merchant ${merchant.id}, tier: ${sponsorTier}`);
           } else {
             const wasHiddenOrBlocked = Boolean(merchant.account_blocked || merchant.is_hidden);
