@@ -7726,6 +7726,10 @@ Working this way is harder and more expensive. The actives still have to earn th
                me.trial_days, me.trial_ends_at, me.trial_warning_sent_at, me.trial_paused_reason,
                me.is_presetup, me.is_claimed, me.presetup_claimed_at,
                me.require_card_on_claim, me.claim_details_saved_at,
+               CASE WHEN me.is_fullpage_sponsored = true AND (me.fullpage_sponsored_until IS NULL OR me.fullpage_sponsored_until >= NOW()) AND me.stripe_fullpage_sponsor_subscription_id IS NOT NULL THEN true ELSE false END AS has_paid_fullpage_sponsor,
+               CASE WHEN (me.is_web_sponsored = true OR me.is_app_sponsored = true) AND ((me.web_sponsored_until IS NULL OR me.web_sponsored_until >= NOW()) OR (me.app_sponsored_until IS NULL OR me.app_sponsored_until >= NOW())) AND (me.stripe_bundle_sponsor_subscription_id IS NOT NULL OR (me.stripe_web_sponsor_subscription_id IS NOT NULL AND me.stripe_web_sponsor_subscription_id = me.stripe_app_sponsor_subscription_id)) THEN true ELSE false END AS has_paid_bundle_sponsor,
+               CASE WHEN me.is_web_sponsored = true AND (me.web_sponsored_until IS NULL OR me.web_sponsored_until >= NOW()) AND me.stripe_web_sponsor_subscription_id IS NOT NULL AND me.stripe_bundle_sponsor_subscription_id IS NULL AND (me.stripe_app_sponsor_subscription_id IS NULL OR me.stripe_web_sponsor_subscription_id <> me.stripe_app_sponsor_subscription_id) THEN true ELSE false END AS has_paid_web_sponsor,
+               CASE WHEN me.is_app_sponsored = true AND (me.app_sponsored_until IS NULL OR me.app_sponsored_until >= NOW()) AND me.stripe_app_sponsor_subscription_id IS NOT NULL AND me.stripe_bundle_sponsor_subscription_id IS NULL AND (me.stripe_web_sponsor_subscription_id IS NULL OR me.stripe_web_sponsor_subscription_id <> me.stripe_app_sponsor_subscription_id) THEN true ELSE false END AS has_paid_app_sponsor,
                (SELECT COUNT(*)::int FROM "MerchantMember" WHERE merchant_id = me.id) AS member_count
         FROM "ContractorMerchantAttribution" a
         JOIN "Merchant" me ON me.id = a.merchant_id
@@ -7753,7 +7757,7 @@ Working this way is harder and more expensive. The actives still have to earn th
       const repPayoutsAll = await sql`SELECT status, total_cents, commission_cents, retainer_cents, milestone_bonus_cents, retention_bonus_cents, special_bonus_cents FROM "ContractorPayout" WHERE contractor_id = ${repId}`;
       const paid_cents = repPayoutsAll.filter(p => p.status === 'paid').reduce((s, p) => s + (p.total_cents || 0), 0);
 
-      // Real-time live commission from paid invoices (strictly pre-tax revenue)
+      // Real-time live commission from paid invoices (strictly pre-tax revenue, including paid Boost add-ons on any tier)
       const liveEarnedInvoices = await sql`
         SELECT i.id, COALESCE(i.subtotal_cents, i.amount_cents)::int AS amount_cents, i.paid_at, i.merchant_id
         FROM "Invoice" i
@@ -7763,7 +7767,6 @@ Working this way is harder and more expensive. The actives still have to earn th
           AND a.commission_start_date IS NOT NULL
           AND i.status = 'paid'
           AND COALESCE(i.subtotal_cents, i.amount_cents) > 0
-          AND m.subscription_tier NOT IN ('free_for_life', 'trial', 'free')
           AND ((i.paid_at AT TIME ZONE 'America/Los_Angeles')::date >= a.commission_start_date)
           AND (a.commission_end_date IS NULL OR (i.paid_at AT TIME ZONE 'America/Los_Angeles')::date <= a.commission_end_date)
       `;
