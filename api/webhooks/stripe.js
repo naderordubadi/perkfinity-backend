@@ -645,7 +645,8 @@ module.exports = async (req, res) => {
         const [merchant] = await sql`
           SELECT id, business_name, billing_status, stripe_subscription_id,
                  stripe_bundle_sponsor_subscription_id, stripe_app_sponsor_subscription_id,
-                 stripe_web_sponsor_subscription_id, stripe_fullpage_sponsor_subscription_id
+                 stripe_web_sponsor_subscription_id, stripe_fullpage_sponsor_subscription_id,
+                 stripe_sponsor_subscription_id
           FROM "Merchant"
           WHERE stripe_customer_id = ${customerId}
           LIMIT 1
@@ -660,8 +661,18 @@ module.exports = async (req, res) => {
 
         const deletedItemPriceIds = (subscription.items?.data || []).map(it => it?.price?.id).filter(Boolean);
         const matchesFullpagePrice = Boolean(process.env.STRIPE_SPONSOR_FULLPAGE_PRICE_ID && deletedItemPriceIds.includes(process.env.STRIPE_SPONSOR_FULLPAGE_PRICE_ID));
+        const matchesBundlePrice = Boolean(process.env.STRIPE_SPONSOR_BUNDLE_PRICE_ID && deletedItemPriceIds.includes(process.env.STRIPE_SPONSOR_BUNDLE_PRICE_ID));
+        const isLegacySharedBundle = Boolean(
+          merchant.stripe_web_sponsor_subscription_id === subscriptionId &&
+          merchant.stripe_app_sponsor_subscription_id === subscriptionId
+        );
 
-        if (merchant.stripe_bundle_sponsor_subscription_id === subscriptionId) {
+        if (
+          merchant.stripe_bundle_sponsor_subscription_id === subscriptionId ||
+          isLegacySharedBundle ||
+          matchesBundlePrice ||
+          (subscription.metadata?.is_sponsor_purchase === 'true' && subscription.metadata?.sponsor_tier === 'bundle')
+        ) {
           // It's the bundle sponsor subscription being deleted
           await sql`
             UPDATE "Merchant"
@@ -669,7 +680,10 @@ module.exports = async (req, res) => {
                 is_web_sponsored = false,
                 app_sponsored_until = NULL,
                 web_sponsored_until = NULL,
-                stripe_bundle_sponsor_subscription_id = NULL,
+                stripe_bundle_sponsor_subscription_id = CASE WHEN stripe_bundle_sponsor_subscription_id = ${subscriptionId} THEN NULL ELSE stripe_bundle_sponsor_subscription_id END,
+                stripe_web_sponsor_subscription_id = CASE WHEN stripe_web_sponsor_subscription_id = ${subscriptionId} THEN NULL ELSE stripe_web_sponsor_subscription_id END,
+                stripe_app_sponsor_subscription_id = CASE WHEN stripe_app_sponsor_subscription_id = ${subscriptionId} THEN NULL ELSE stripe_app_sponsor_subscription_id END,
+                stripe_sponsor_subscription_id = CASE WHEN stripe_sponsor_subscription_id = ${subscriptionId} THEN NULL ELSE stripe_sponsor_subscription_id END,
                 updated_at = NOW()
             WHERE id = ${merchant.id}
           `;

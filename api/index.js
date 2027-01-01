@@ -6010,7 +6010,7 @@ Working this way is harder and more expensive. The actives still have to earn th
         targetMerchantId,
         start,
         end,
-        userRole === 'admin'
+        Boolean(isAdmin)
       );
 
       let totalViews = 0;
@@ -10916,7 +10916,32 @@ Working this way is harder and more expensive. The actives still have to earn th
       }
     }
 
-    // ── POST /api/v1/merchants/:id/cancel — Self-service cancel (Free For Life / no Stripe)
+    // Helper: best-effort schedule cancel_at_period_end on any paid sponsorship add-ons when main account cancels
+    async function cancelAnyPaidSponsorAddons(merchantRow) {
+      const STRIPE_KEY = process.env.STRIPE_SECRET_KEY;
+      if (!STRIPE_KEY || !merchantRow) return;
+      const ids = [...new Set([
+        merchantRow.stripe_bundle_sponsor_subscription_id,
+        merchantRow.stripe_web_sponsor_subscription_id,
+        merchantRow.stripe_app_sponsor_subscription_id,
+        merchantRow.stripe_fullpage_sponsor_subscription_id,
+        merchantRow.stripe_sponsor_subscription_id,
+      ].filter(Boolean))];
+      if (ids.length === 0) return;
+      const sClient = Stripe(STRIPE_KEY);
+      await Promise.all(ids.map(async (sId) => {
+        try {
+          const sObj = await sClient.subscriptions.retrieve(sId);
+          if (sObj && sObj.status !== 'canceled' && !sObj.cancel_at_period_end && sObj.cancel_at === null) {
+            await sClient.subscriptions.update(sId, { cancel_at_period_end: true });
+          }
+        } catch (err) {
+          console.warn(`[CancelAccount] Could not cancel sponsor sub ${sId}:`, err.message);
+        }
+      }));
+    }
+
+    // ── POST /api/v1/merchants/:id/cancel — Self-service cancel (Free For Life / no primary Stripe sub)
     const fflCancelMatch = url.match(/\/api\/v1\/merchants\/([a-zA-Z0-9_-]+)\/cancel$/);
     if (method === 'POST' && fflCancelMatch) {
       const merchantId = fflCancelMatch[1];
@@ -10927,11 +10952,17 @@ Working this way is harder and more expensive. The actives still have to earn th
       catch (err) { return send(res, 401, { success: false, error: 'Invalid token' }); }
       if (payload.merchantId !== merchantId) return send(res, 403, { success: false, error: 'Forbidden' });
 
-      const [merchant] = await sql`SELECT subscription_tier FROM "Merchant" WHERE id = ${merchantId} LIMIT 1`;
+      const [merchant] = await sql`
+        SELECT subscription_tier, stripe_bundle_sponsor_subscription_id, stripe_web_sponsor_subscription_id,
+               stripe_app_sponsor_subscription_id, stripe_fullpage_sponsor_subscription_id, stripe_sponsor_subscription_id
+        FROM "Merchant" WHERE id = ${merchantId} LIMIT 1
+      `;
       if (!merchant) return send(res, 404, { success: false, error: 'Merchant not found' });
       if (merchant.subscription_tier !== 'free_for_life') {
         return send(res, 400, { success: false, error: 'This endpoint is for Free For Life accounts only. Use /billing/cancel for paid accounts.' });
       }
+
+      await cancelAnyPaidSponsorAddons(merchant);
 
       await sql`
         UPDATE "Merchant"
@@ -10969,18 +11000,38 @@ Working this way is harder and more expensive. The actives still have to earn th
       const stripeClient = STRIPE_KEY ? Stripe(STRIPE_KEY) : null;
 
       const [merchant] = await sql`
-        SELECT stripe_subscription_id, stripe_customer_id
+        SELECT stripe_subscription_id, stripe_customer_id,
+               stripe_bundle_sponsor_subscription_id, stripe_web_sponsor_subscription_id,
+               stripe_app_sponsor_subscription_id, stripe_fullpage_sponsor_subscription_id, stripe_sponsor_subscription_id
         FROM "Merchant" WHERE id = ${merchantId} LIMIT 1
       `;
       if (!merchant) return send(res, 404, { success: false, error: 'Merchant not found' });
 
       try {
+        let hasLivePrimarySub = false;
         if (merchant.stripe_subscription_id) {
-          // ── Active subscription: schedule cancellation at period end ──
           if (!stripeClient) return send(res, 500, { success: false, error: 'Stripe not configured' });
-          await stripeClient.subscriptions.update(merchant.stripe_subscription_id, {
-            cancel_at_period_end: true,
-          });
+          try {
+            const primarySub = await stripeClient.subscriptions.retrieve(merchant.stripe_subscription_id);
+            if (primarySub && primarySub.status !== 'canceled' && primarySub.status !== 'incomplete_expired') {
+              hasLivePrimarySub = true;
+              if (!primarySub.cancel_at_period_end && primarySub.cancel_at === null) {
+                await stripeClient.subscriptions.update(merchant.stripe_subscription_id, {
+                  cancel_at_period_end: true,
+                });
+              }
+            }
+          } catch (subErr) {
+            if (!(subErr && (subErr.code === 'resource_missing' || /No such subscription/i.test(subErr.message || '')))) {
+              throw subErr;
+            }
+          }
+        }
+
+        await cancelAnyPaidSponsorAddons(merchant);
+
+        if (hasLivePrimarySub) {
+          // ── Active subscription: schedule cancellation at period end ──
           await sql`
             UPDATE "Merchant"
             SET billing_status = 'pending_cancellation'
@@ -10988,7 +11039,7 @@ Working this way is harder and more expensive. The actives still have to earn th
           `;
           return send(res, 200, { success: true, message: 'Subscription will cancel at period end' });
         } else {
-          // ── Trial/promo: no active subscription — block & hide immediately ──
+          // ── Trial/promo or already-ended primary sub: block & hide immediately ──
           // Stripe customer and saved card are preserved for reactivation within 6 months.
           // They will be cleaned up when the account is permanently deleted.
           await sql`
@@ -10997,6 +11048,7 @@ Working this way is harder and more expensive. The actives still have to earn th
                 is_hidden                      = true,
                 billing_status                 = 'cancelled',
                 cancelled_at                   = NOW(),
+                stripe_subscription_id         = NULL,
                 billing_starts_at_member_count = NULL,
                 trial_days                     = NULL,
                 trial_ends_at                  = NULL,
@@ -11073,6 +11125,88 @@ Working this way is harder and more expensive. The actives still have to earn th
         LIMIT 20
       `;
 
+      const isWebActiveNow = Boolean(merchant.is_web_sponsored && (!merchant.web_sponsored_until || new Date(merchant.web_sponsored_until) >= new Date()));
+      const isAppActiveNow = Boolean(merchant.is_app_sponsored && (!merchant.app_sponsored_until || new Date(merchant.app_sponsored_until) >= new Date()));
+      const isFullpageActiveNow = Boolean(merchant.is_fullpage_sponsored && (!merchant.fullpage_sponsored_until || new Date(merchant.fullpage_sponsored_until) >= new Date()));
+
+      const rawBundleSubId = merchant.stripe_bundle_sponsor_subscription_id
+        || ((merchant.stripe_web_sponsor_subscription_id && merchant.stripe_web_sponsor_subscription_id === merchant.stripe_app_sponsor_subscription_id)
+          ? merchant.stripe_web_sponsor_subscription_id
+          : null)
+        || ((merchant.is_web_sponsored && merchant.is_app_sponsored && merchant.stripe_sponsor_subscription_id)
+          ? merchant.stripe_sponsor_subscription_id
+          : null);
+      const rawWebSubId = (!rawBundleSubId || merchant.stripe_web_sponsor_subscription_id !== rawBundleSubId)
+        ? (merchant.stripe_web_sponsor_subscription_id || null)
+        : null;
+      const rawAppSubId = (!rawBundleSubId || merchant.stripe_app_sponsor_subscription_id !== rawBundleSubId)
+        ? (merchant.stripe_app_sponsor_subscription_id || null)
+        : null;
+      const rawFullpageSubId = merchant.stripe_fullpage_sponsor_subscription_id || null;
+
+      // Check Stripe live status for any stored sponsorship subscription IDs (auto-healing dead/canceled IDs if a webhook was missed)
+      const sponsorSubCancelMap = {};
+      const sponsorSubPeriodEndMap = {};
+      const deadSponsorSubIds = new Set();
+      const storedSponsorSubIds = [...new Set([
+        rawBundleSubId,
+        rawWebSubId,
+        rawAppSubId,
+        rawFullpageSubId,
+      ].filter(Boolean))];
+
+      if (storedSponsorSubIds.length > 0 && process.env.STRIPE_SECRET_KEY) {
+        const stripeBillingClient = Stripe(process.env.STRIPE_SECRET_KEY);
+        await Promise.all(storedSponsorSubIds.map(async (sId) => {
+          try {
+            const sObj = await stripeBillingClient.subscriptions.retrieve(sId);
+            if (!sObj || sObj.status === 'canceled' || sObj.status === 'incomplete_expired') {
+              deadSponsorSubIds.add(sId);
+            } else {
+              sponsorSubCancelMap[sId] = Boolean(sObj.cancel_at_period_end === true || sObj.cancel_at !== null);
+              const cpe = sObj.current_period_end || sObj.items?.data?.[0]?.current_period_end || sObj.cancel_at || null;
+              if (cpe) sponsorSubPeriodEndMap[sId] = new Date(cpe * 1000).toISOString();
+            }
+          } catch (err) {
+            if (err && (err.code === 'resource_missing' || /No such subscription/i.test(err.message || ''))) {
+              deadSponsorSubIds.add(sId);
+            } else {
+              sponsorSubCancelMap[sId] = false;
+            }
+          }
+        }));
+
+        // Self-heal stale canceled subscription pointers in DB if a webhook was missed
+        for (const deadId of deadSponsorSubIds) {
+          sql`
+            UPDATE "Merchant"
+            SET stripe_bundle_sponsor_subscription_id = CASE WHEN stripe_bundle_sponsor_subscription_id = ${deadId} THEN NULL ELSE stripe_bundle_sponsor_subscription_id END,
+                stripe_web_sponsor_subscription_id = CASE WHEN stripe_web_sponsor_subscription_id = ${deadId} THEN NULL ELSE stripe_web_sponsor_subscription_id END,
+                stripe_app_sponsor_subscription_id = CASE WHEN stripe_app_sponsor_subscription_id = ${deadId} THEN NULL ELSE stripe_app_sponsor_subscription_id END,
+                stripe_fullpage_sponsor_subscription_id = CASE WHEN stripe_fullpage_sponsor_subscription_id = ${deadId} THEN NULL ELSE stripe_fullpage_sponsor_subscription_id END,
+                stripe_sponsor_subscription_id = CASE WHEN stripe_sponsor_subscription_id = ${deadId} THEN NULL ELSE stripe_sponsor_subscription_id END
+            WHERE id = ${merchantId}
+          `.catch(() => {});
+        }
+      }
+
+      const bundleSubId = (rawBundleSubId && !deadSponsorSubIds.has(rawBundleSubId)) ? rawBundleSubId : null;
+      const webSubId = (rawWebSubId && !deadSponsorSubIds.has(rawWebSubId)) ? rawWebSubId : null;
+      const appSubId = (rawAppSubId && !deadSponsorSubIds.has(rawAppSubId)) ? rawAppSubId : null;
+      const fullpageSubId = (rawFullpageSubId && !deadSponsorSubIds.has(rawFullpageSubId)) ? rawFullpageSubId : null;
+
+      const resolvedWebUntil = (bundleSubId && sponsorSubPeriodEndMap[bundleSubId])
+        || (webSubId && sponsorSubPeriodEndMap[webSubId])
+        || merchant.web_sponsored_until
+        || null;
+      const resolvedAppUntil = (bundleSubId && sponsorSubPeriodEndMap[bundleSubId])
+        || (appSubId && sponsorSubPeriodEndMap[appSubId])
+        || merchant.app_sponsored_until
+        || null;
+      const resolvedFullpageUntil = (fullpageSubId && sponsorSubPeriodEndMap[fullpageSubId])
+        || merchant.fullpage_sponsored_until
+        || null;
+
       return send(res, 200, {
         success: true,
         data: {
@@ -11090,17 +11224,21 @@ Working this way is harder and more expensive. The actives still have to earn th
           has_stripe: !!merchant.stripe_customer_id,
           has_payment_method: !!merchant.stripe_payment_method_id,
           has_subscription: !!merchant.stripe_subscription_id,
-          has_sponsor_subscription: !!merchant.stripe_sponsor_subscription_id || !!merchant.stripe_bundle_sponsor_subscription_id || !!merchant.stripe_web_sponsor_subscription_id || !!merchant.stripe_app_sponsor_subscription_id || !!merchant.stripe_fullpage_sponsor_subscription_id,
-          has_bundle_subscription: !!merchant.stripe_bundle_sponsor_subscription_id || (!!merchant.stripe_web_sponsor_subscription_id && merchant.stripe_web_sponsor_subscription_id === merchant.stripe_app_sponsor_subscription_id),
-          has_web_subscription: !!merchant.stripe_web_sponsor_subscription_id,
-          has_app_subscription: !!merchant.stripe_app_sponsor_subscription_id,
-          has_fullpage_subscription: !!merchant.stripe_fullpage_sponsor_subscription_id,
-          is_web_sponsored: merchant.is_web_sponsored && (!merchant.web_sponsored_until || new Date(merchant.web_sponsored_until) >= new Date()) ? true : false,
-          is_app_sponsored: merchant.is_app_sponsored && (!merchant.app_sponsored_until || new Date(merchant.app_sponsored_until) >= new Date()) ? true : false,
-          is_fullpage_sponsored: merchant.is_fullpage_sponsored && (!merchant.fullpage_sponsored_until || new Date(merchant.fullpage_sponsored_until) >= new Date()) ? true : false,
-          web_sponsored_until: merchant.web_sponsored_until || null,
-          app_sponsored_until: merchant.app_sponsored_until || null,
-          fullpage_sponsored_until: merchant.fullpage_sponsored_until || null,
+          has_sponsor_subscription: Boolean(bundleSubId || webSubId || appSubId || fullpageSubId),
+          has_bundle_subscription: !!bundleSubId,
+          has_web_subscription: !!webSubId,
+          has_app_subscription: !!appSubId,
+          has_fullpage_subscription: !!fullpageSubId,
+          bundle_cancel_at_period_end: Boolean(bundleSubId && sponsorSubCancelMap[bundleSubId]),
+          web_cancel_at_period_end: Boolean(webSubId && sponsorSubCancelMap[webSubId]),
+          app_cancel_at_period_end: Boolean(appSubId && sponsorSubCancelMap[appSubId]),
+          fullpage_cancel_at_period_end: Boolean(fullpageSubId && sponsorSubCancelMap[fullpageSubId]),
+          is_web_sponsored: isWebActiveNow,
+          is_app_sponsored: isAppActiveNow,
+          is_fullpage_sponsored: isFullpageActiveNow,
+          web_sponsored_until: resolvedWebUntil,
+          app_sponsored_until: resolvedAppUntil,
+          fullpage_sponsored_until: resolvedFullpageUntil,
           cover_photo_url: formatMerchantImages({ id: merchantId, cover_photo_url: merchant.cover_photo_url, updated_at: merchant.updated_at }, req).cover_photo_url || null,
           promo_banner_url: formatMerchantImages({ id: merchantId, promo_banner_url: merchant.promo_banner_url, updated_at: merchant.updated_at }, req).promo_banner_url || null,
           rating_score: merchant.rating_score || null,
@@ -11351,6 +11489,12 @@ Working this way is harder and more expensive. The actives still have to earn th
           await sql`UPDATE "Merchant" SET stripe_customer_id = ${stripeCustomerId} WHERE id = ${merchantId}`;
         }
 
+        const sponsorMetadata = {
+          merchant_id: merchantId,
+          sponsor_tier: tier,
+          is_sponsor_purchase: 'true'
+        };
+
         const session = await stripeClient.checkout.sessions.create({
           customer: stripeCustomerId,
           payment_method_types: ['card'],
@@ -11359,10 +11503,9 @@ Working this way is harder and more expensive. The actives still have to earn th
           ...stripeAutoTaxCheckoutOptions({ hasCustomer: Boolean(stripeCustomerId) }),
           success_url: `${origin}/dashboard.html?tab=billing&sponsor_success=true&session_id={CHECKOUT_SESSION_ID}`,
           cancel_url: `${origin}/dashboard.html?tab=billing`,
-          metadata: {
-            merchant_id: merchantId,
-            sponsor_tier: tier,
-            is_sponsor_purchase: 'true'
+          metadata: sponsorMetadata,
+          subscription_data: {
+            metadata: sponsorMetadata
           }
         });
 
@@ -11461,8 +11604,14 @@ Working this way is harder and more expensive. The actives still have to earn th
       try {
         const { tier } = req.body || {};
 
+        const STRIPE_KEY = process.env.STRIPE_SECRET_KEY;
+        if (!STRIPE_KEY) return send(res, 500, { success: false, error: 'Stripe not configured' });
+        const stripeClient = Stripe(STRIPE_KEY);
+
         const [merchant] = await sql`
-          SELECT stripe_bundle_sponsor_subscription_id, stripe_app_sponsor_subscription_id, stripe_web_sponsor_subscription_id, stripe_fullpage_sponsor_subscription_id
+          SELECT stripe_bundle_sponsor_subscription_id, stripe_app_sponsor_subscription_id,
+                 stripe_web_sponsor_subscription_id, stripe_fullpage_sponsor_subscription_id,
+                 stripe_sponsor_subscription_id, is_web_sponsored, is_app_sponsored
           FROM "Merchant"
           WHERE id = ${merchantId}
           LIMIT 1
@@ -11471,20 +11620,56 @@ Working this way is harder and more expensive. The actives still have to earn th
         if (!merchant) return send(res, 404, { success: false, error: 'Merchant not found' });
         
         let subId = null;
-        if (tier === 'bundle') subId = merchant.stripe_bundle_sponsor_subscription_id;
-        else if (tier === 'app') subId = merchant.stripe_app_sponsor_subscription_id;
-        else if (tier === 'web') subId = merchant.stripe_web_sponsor_subscription_id;
-        else if (tier === 'fullpage') subId = merchant.stripe_fullpage_sponsor_subscription_id;
-        else return send(res, 400, { success: false, error: 'Invalid or missing tier' });
+        if (tier === 'bundle') {
+          subId = merchant.stripe_bundle_sponsor_subscription_id
+            || ((merchant.stripe_web_sponsor_subscription_id && merchant.stripe_web_sponsor_subscription_id === merchant.stripe_app_sponsor_subscription_id)
+              ? merchant.stripe_web_sponsor_subscription_id
+              : null)
+            || ((merchant.is_web_sponsored && merchant.is_app_sponsored && merchant.stripe_sponsor_subscription_id)
+              ? merchant.stripe_sponsor_subscription_id
+              : null);
+        } else if (tier === 'app') {
+          subId = merchant.stripe_app_sponsor_subscription_id;
+        } else if (tier === 'web') {
+          subId = merchant.stripe_web_sponsor_subscription_id;
+        } else if (tier === 'fullpage') {
+          subId = merchant.stripe_fullpage_sponsor_subscription_id;
+        } else {
+          return send(res, 400, { success: false, error: 'Invalid or missing tier' });
+        }
 
-        if (!subId) return send(res, 400, { success: false, error: `No active ${tier} sponsorship` });
+        if (!subId) return send(res, 400, { success: false, error: `No active paid ${tier} sponsorship subscription found` });
+
+        // Retrieve first so already-canceled or already-scheduled subscriptions succeed idempotently
+        const existingSub = await stripeClient.subscriptions.retrieve(subId);
+        if (existingSub.status === 'canceled') {
+          return send(res, 200, {
+            success: true,
+            already_cancelled: true,
+            cancel_at_period_end: true
+          });
+        }
+        if (existingSub.cancel_at_period_end === true || existingSub.cancel_at !== null) {
+          const existingPeriodEnd = existingSub.current_period_end || existingSub.items?.data?.[0]?.current_period_end || null;
+          return send(res, 200, {
+            success: true,
+            already_scheduled: true,
+            cancel_at_period_end: true,
+            current_period_end: existingPeriodEnd ? new Date(existingPeriodEnd * 1000).toISOString() : null
+          });
+        }
 
         // Cancel at period end
-        await stripeClient.subscriptions.update(subId, {
+        const updatedSub = await stripeClient.subscriptions.update(subId, {
           cancel_at_period_end: true
         });
+        const periodEndSec = updatedSub.current_period_end || updatedSub.items?.data?.[0]?.current_period_end || null;
 
-        return send(res, 200, { success: true });
+        return send(res, 200, {
+          success: true,
+          cancel_at_period_end: true,
+          current_period_end: periodEndSec ? new Date(periodEndSec * 1000).toISOString() : null
+        });
       } catch (err) {
         console.error('Sponsor cancel error:', err);
         return send(res, 500, { success: false, error: err.message });
@@ -11870,7 +12055,9 @@ Working this way is harder and more expensive. The actives still have to earn th
       if (payload.merchantId !== merchantId) return send(res, 403, { success: false, error: 'Forbidden' });
 
       const [merchant] = await sql`
-        SELECT id, subscription_tier, billing_status, is_presetup, billing_starts_at_member_count, trial_days, trial_ends_at, stripe_subscription_id
+        SELECT id, subscription_tier, billing_status, is_presetup, billing_starts_at_member_count, trial_days, trial_ends_at, stripe_subscription_id,
+               stripe_bundle_sponsor_subscription_id, stripe_web_sponsor_subscription_id,
+               stripe_app_sponsor_subscription_id, stripe_fullpage_sponsor_subscription_id, stripe_sponsor_subscription_id
         FROM "Merchant" WHERE id = ${merchantId} LIMIT 1
       `;
       if (!merchant) return send(res, 404, { success: false, error: 'Merchant not found' });
@@ -11880,6 +12067,8 @@ Working this way is harder and more expensive. The actives still have to earn th
       if (merchant.stripe_subscription_id) {
         return send(res, 400, { success: false, error: 'Active subscription exists. Use /billing/cancel instead.' });
       }
+
+      await cancelAnyPaidSponsorAddons(merchant);
 
       await sql`
         UPDATE "Merchant"
